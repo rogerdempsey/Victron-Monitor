@@ -1,10 +1,8 @@
-// Victron BLE Monitor - ESP32
+// Victron BLE Monitor & NMEA 0183 UDP Gateway - ESP32-S3
 //
-// Scans Victron "Instant Readout" BLE advertisements from a SmartShunt
-// (battery monitor) and two SmartSolar/BlueSolar MPPTs (Port & Starboard),
-// decrypts them, and serves a live dashboard with a current-flow diagram.
-//
-// Library: scottp/victronble (installed automatically via platformio.ini)
+// Scans Victron BLE advertisements, reads local GPS (4800 baud), Anemometer (4800 baud) 
+// & AIS (38400 baud) via MAX3232 RS232-TTL adapters, broadcasts NMEA data via UDP port 10110,
+// and serves a live dashboard and NMEA gateway webpage.
 
 #include <Arduino.h>
 #include <string.h>  // strstr, strncmp - used by jsonNumberField/jsonBoolField
@@ -25,22 +23,41 @@
 #include <DallasTemperature.h>
 #include <math.h>
 
-
 // Network hostname - shows up in your router's client list / DHCP leases.
 const char* DEVICE_HOSTNAME = "VictronGPS";
 
-// TCP Navigation Data Endpoints
-const char* GPS_HOST = "192.168.8.178";
-const uint16_t GPS_PORT = 10110;
-WiFiClient gpsClient;
-String gpsRxBuf = "";
-uint32_t lastGpsReconnect = 0;
+// ---------------------------------------------------------------------
+// NMEA 0183 Hardware Serial & UDP Broadcast Configuration
+// ---------------------------------------------------------------------
+HardwareSerial SerialGPS(1);
+HardwareSerial SerialAIS(2);
+HardwareSerial SerialWind(0);
 
-const char* AIS_HOST = "192.168.8.144";
-const uint16_t AIS_PORT = 9000;
-WiFiClient aisClient;
-String aisRxBuf = "";
-uint32_t lastAisReconnect = 0;
+#define GPS_RX_PIN 17 
+#define GPS_TX_PIN 16
+#define AIS_RX_PIN 5 
+#define AIS_TX_PIN 8
+#define WIND_RX_PIN 7 
+#define WIND_TX_PIN 6 
+
+// Anemometer bearing calibration offset in degrees (-180.0 to 180.0)
+// Adjust this value to compensate for physical mounting alignment.
+const double WIND_BEARING_OFFSET_DEG = 175.0;
+
+WiFiUDP udpNmea;
+const uint16_t NMEA_UDP_PORT = 10110;
+
+String gpsSerialRxBuf = "";
+String aisSerialRxBuf = "";
+String windSerialRxBuf = "";
+
+uint32_t gpsMsgCount = 0;
+uint32_t aisMsgCount = 0;
+uint32_t windMsgCount = 0;
+
+String gpsLastMsg = "";
+String aisLastMsg = "";
+String windLastMsg = "";
 
 struct {
   bool everSeen = false;
@@ -51,6 +68,11 @@ struct {
   bool everSeen = false;
   uint32_t lastByte = 0;
 } aisLinkStatus;
+
+struct {
+  bool everSeen = false;
+  uint32_t lastSentence = 0;
+} windLinkStatus;
 
 bool gpsTimeValid = false;
 uint32_t gpsTimeLastSet = 0;
@@ -64,7 +86,14 @@ struct {
   double courseDeg = 0;
 } gpsFix;
 
-
+struct {
+  bool valid = false;
+  uint32_t lastUpdate = 0;
+  double windAngle = 0;
+  double windSpeed = 0;
+  char units = 'N';
+  char ref = 'R';
+} windFix;
 
 // ---------------------------------------------------------------------
 // Astronomical Solar Calculation Structure & Function
@@ -77,10 +106,8 @@ struct SunTimes {
   time_t civilDusk; // Sun at -6 deg
 };
 
-
 // Convert a UTC struct tm into a time_t Unix timestamp without using TZ
 time_t utcMktime(const struct tm& tm) {
-    // Days per month in a non-leap year
     static const int daysBeforeMonth[] = {
         0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
     };
@@ -88,12 +115,9 @@ time_t utcMktime(const struct tm& tm) {
     int year = tm.tm_year + 1900;
     int month = tm.tm_mon;
 
-    // Calculate leap years since Epoch (1970)
     int leapYears = (year - 1969) / 4 - (year - 1901) / 100 + (year - 1601) / 400;
-
     long days = (year - 1970) * 365 + leapYears + daysBeforeMonth[month] + (tm.tm_mday - 1);
 
-    // Add extra leap day if current year is a leap year and past February
     bool isLeap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
     if (isLeap && month > 1) {
         days++;
@@ -140,17 +164,14 @@ SunTimes calculateSunTimes(double lat, double lon, time_t epochUtc) {
     H /= 15.0;
 
     double T = H + RA - (0.06571 * t) - 6.622;
-
     double UT = T - lngHour;
     
-    // Compute midnight UTC for the given day using utcMktime
     struct tm tmDay = {};
     tmDay.tm_year = tmUtc.tm_year;
     tmDay.tm_mon  = tmUtc.tm_mon;
     tmDay.tm_mday = tmUtc.tm_mday;
     
     time_t dayStartUtc = utcMktime(tmDay);
-
     return dayStartUtc + (time_t)(UT * 3600.0);
   };
 
@@ -189,7 +210,6 @@ int shunt24hHead = 0;
 int shunt24hCount = 0;
 uint32_t lastShunt24hSampleAt = 0;
 
-// Shunt current accumulator for 10-minute continuous averaging
 float shuntSumCurrent = 0;
 uint32_t shuntSampleCount = 0;
 
@@ -206,13 +226,25 @@ int temp24hHead = 0;
 int temp24hCount = 0;
 uint32_t lastTemp24hSampleAt = 0;
 
+const uint32_t WIND_24H_INTERVAL_MS = 10UL * 60 * 1000UL;
+const int WIND_24H_SIZE = 144;
+struct WindHistoryPoint {
+  uint32_t timestamp;
+  float speed;
+  float angle;
+};
+WindHistoryPoint wind24hHistory[WIND_24H_SIZE];
+int wind24hHead = 0;
+int wind24hCount = 0;
+uint32_t lastWind24hSampleAt = 0;
+
 // ---------------------------------------------------------------------
 // Persistent 30-Day Solar Yield & Daily Peak Storage (NVS)
 // ---------------------------------------------------------------------
 Preferences prefs;
 
 struct SolarDailyPoint {
-  uint32_t epochDay; // Day index: epochSeconds / 86400
+  uint32_t epochDay;
   float portMaxAmps;
   float stbdMaxAmps;
   float portYieldAh;
@@ -225,26 +257,19 @@ int solar30dCount = 0;
 uint32_t lastEpochDay = 0;
 
 String nmeaField(const String &s, int fieldIndex) {
+  int star = s.indexOf('*');
+  String body = (star >= 0) ? s.substring(0, star) : s;
+
   int start = 0;
   for (int i = 0; i < fieldIndex; i++) {
-    int c = s.indexOf(',', start);
+    int c = body.indexOf(',', start);
     if (c < 0) return "";
     start = c + 1;
   }
-  int end = s.indexOf(',', start);
-  if (end < 0) end = s.length();
-  return s.substring(start, end);
+  int end = body.indexOf(',', start);
+  if (end < 0) end = body.length();
+  return body.substring(start, end);
 }
-
-static long daysFromEpoch(int year, int month, int day) {
-  year -= month <= 2;
-  long era = (year >= 0 ? year : year - 399) / 400;
-  unsigned yoe = (unsigned)(year - era * 400);
-  unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
-  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  return era * 146097 + (long)doe - 719468;
-}
-
 
 void maybeUpdateGpsTime(const String &line) {
   if (line.length() < 6 || line.charAt(0) != '$') return;
@@ -280,6 +305,7 @@ void maybeUpdateGpsTime(const String &line) {
     for (int i = 0; i < solar24hCount; i++) solar24hHistory[i].timestamp += timeDelta;
     for (int i = 0; i < shunt24hCount; i++) shunt24hHistory[i].timestamp += timeDelta;
     for (int i = 0; i < temp24hCount; i++) temp24hHistory[i].timestamp += timeDelta;
+    for (int i = 0; i < wind24hCount; i++) wind24hHistory[i].timestamp += timeDelta;
   }
 }
 
@@ -314,86 +340,173 @@ void maybeUpdateGpsPosition(const String &line) {
   gpsFix.lastUpdate = millis();
 }
 
+void maybeUpdateWindData(const String &line) {
+  if (line.length() < 6 || line.charAt(0) != '$') return;
+  if (line.substring(3, 6) != "MWV") return;
+
+  String angleStr = nmeaField(line, 1);
+  String refStr   = nmeaField(line, 2);
+  String speedStr = nmeaField(line, 3);
+  String unitStr  = nmeaField(line, 4);
+  String statusStr = nmeaField(line, 5);
+
+  if (statusStr.length() > 0 && statusStr != "A") return;
+  if (angleStr.length() == 0 || speedStr.length() == 0) return;
+
+  double rawAngle = angleStr.toDouble();
+  double adjustedAngle = rawAngle + WIND_BEARING_OFFSET_DEG;
+  while (adjustedAngle >= 360.0) adjustedAngle -= 360.0;
+  while (adjustedAngle < 0.0) adjustedAngle += 360.0;
+
+  windFix.windAngle = adjustedAngle;
+  windFix.windSpeed = speedStr.toDouble();
+  if (refStr.length() > 0) windFix.ref = refStr.charAt(0);
+  if (unitStr.length() > 0) windFix.units = unitStr.charAt(0);
+  windFix.valid = true;
+  windFix.lastUpdate = millis();
+}
+
 void processNmeaSentence(const String &line) {
   uint32_t now = millis();
   if (line.startsWith("$")) {
-    gpsLinkStatus.everSeen = true;
-    gpsLinkStatus.lastSentence = now;
-    maybeUpdateGpsTime(line);
-    maybeUpdateGpsPosition(line);
+    if (line.substring(3, 6) == "MWV") {
+      windLinkStatus.everSeen = true;
+      windLinkStatus.lastSentence = now;
+      maybeUpdateWindData(line);
+    } else {
+      gpsLinkStatus.everSeen = true;
+      gpsLinkStatus.lastSentence = now;
+      maybeUpdateGpsTime(line);
+      maybeUpdateGpsPosition(line);
+    }
   } else if (line.startsWith("!")) {
     aisLinkStatus.everSeen = true;
     aisLinkStatus.lastByte = now;
   }
 }
 
-const uint32_t GPS_TIMEOUT_MS = 10000; // 10-second timeout for missing data
-
-void pollGpsTcp() {
-  uint32_t now = millis();
-
-  // 1. Force disconnect if the connection was lost or timed out due to no incoming data
-  if (gpsClient.connected() && gpsLinkStatus.everSeen && (now - gpsLinkStatus.lastSentence > GPS_TIMEOUT_MS)) {
-    Serial.println("[GPS] Connection timed out (no data received). Reconnecting...");
-    gpsClient.stop();
-  }
-
-  // 2. Handle reconnection attempt
-  if (!gpsClient.connected()) {
-    if (now - lastGpsReconnect > 5000) {
-      lastGpsReconnect = now;
-      gpsClient.stop(); // Ensure socket resources are freed before connecting
-      Serial.println("[GPS] Attempting TCP reconnect...");
-      if (gpsClient.connect(GPS_HOST, GPS_PORT)) {
-        Serial.println("[GPS] Connected successfully.");
-        // Refresh lastSentence timestamp so it doesn't instantly trigger a timeout on reconnect
-        gpsLinkStatus.lastSentence = millis(); 
-      }
-    }
-    return;
-  }
-
-  // 3. Process incoming data
-  while (gpsClient.available() > 0) {
-    char c = gpsClient.read();
+// ---------------------------------------------------------------------
+// Serial Polling & UDP Broadcast Forwarding
+// ---------------------------------------------------------------------
+void pollGpsSerial() {
+  while (SerialGPS.available() > 0) {
+    char c = SerialGPS.read();
     if (c == '\r') continue;
     if (c == '\n') {
-      gpsRxBuf.trim();
-      if (gpsRxBuf.length() > 0) {
-        processNmeaSentence(gpsRxBuf);
+      gpsSerialRxBuf.trim();
+      if (gpsSerialRxBuf.length() > 0) {
+        gpsMsgCount++;
+        gpsLastMsg = gpsSerialRxBuf;
+        processNmeaSentence(gpsSerialRxBuf);
+
+        // Broadcast via UDP on port 10110
+        udpNmea.beginPacket(IPAddress(255, 255, 255, 255), NMEA_UDP_PORT);
+        udpNmea.print(gpsSerialRxBuf);
+        udpNmea.print("\r\n");
+        udpNmea.endPacket();
       }
-      gpsRxBuf = "";
+      gpsSerialRxBuf = "";
     } else {
-      gpsRxBuf += c;
-      if (gpsRxBuf.length() > 256) gpsRxBuf = "";
+      gpsSerialRxBuf += c;
+      if (gpsSerialRxBuf.length() > 256) gpsSerialRxBuf = "";
     }
   }
 }
 
-void pollAisTcp() {
-  uint32_t now = millis();
-
-  if (!aisClient.connected()) {
-    if (now - lastAisReconnect > 5000) {
-      lastAisReconnect = now;
-      aisClient.stop();
-      aisClient.connect(AIS_HOST, AIS_PORT);
-    }
-    return;
-  }
-
-  while (aisClient.available() > 0) {
-    char c = aisClient.read();
+void pollAisSerial() {
+  while (SerialAIS.available() > 0) {
+    char c = SerialAIS.read();
     if (c == '\r') continue;
     if (c == '\n') {
-      aisRxBuf.trim();
-      if (aisRxBuf.length() > 0) {
-        processNmeaSentence(aisRxBuf);
+      aisSerialRxBuf.trim();
+      if (aisSerialRxBuf.length() > 0) {
+        aisMsgCount++;
+        aisLastMsg = aisSerialRxBuf;
+        processNmeaSentence(aisSerialRxBuf);
+
+        // Broadcast via UDP on port 10110
+        udpNmea.beginPacket(IPAddress(255, 255, 255, 255), NMEA_UDP_PORT);
+        udpNmea.print(aisSerialRxBuf);
+        udpNmea.print("\r\n");
+        udpNmea.endPacket();
       }
-      aisRxBuf = "";
+      aisSerialRxBuf = "";
     } else {
-      aisRxBuf += c;
-      if (aisRxBuf.length() > 256) aisRxBuf = "";
+      aisSerialRxBuf += c;
+      if (aisSerialRxBuf.length() > 256) aisSerialRxBuf = "";
+    }
+  }
+}
+
+// Helper function to calculate NMEA checksum
+uint8_t calculateNmeaChecksum(const char* sentence) {
+  uint8_t checksum = 0;
+  // Skip '$' if present
+  int i = 0;
+  if (sentence[0] == '$' || sentence[0] == '!') i = 1;
+  while (sentence[i] != '\0' && sentence[i] != '*') {
+    checksum ^= sentence[i];
+    i++;
+  }
+  return checksum;
+}
+
+void pollWindSerial() {
+  while (SerialWind.available() > 0) {
+    char c = SerialWind.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      windSerialRxBuf.trim();
+      if (windSerialRxBuf.length() > 0) {
+        windMsgCount++;
+        
+        String broadcastSentence = windSerialRxBuf;
+
+        // If it's an MWV sentence, apply offset and rebuild sentence
+        if (windSerialRxBuf.startsWith("$") && windSerialRxBuf.substring(3, 6) == "MWV") {
+          String angleStr = nmeaField(windSerialRxBuf, 1);
+          String refStr   = nmeaField(windSerialRxBuf, 2);
+          String speedStr = nmeaField(windSerialRxBuf, 3);
+          String unitStr  = nmeaField(windSerialRxBuf, 4);
+          String statusStr = nmeaField(windSerialRxBuf, 5);
+
+          if (angleStr.length() > 0 && speedStr.length() > 0) {
+            double rawAngle = angleStr.toDouble();
+            double adjustedAngle = rawAngle + WIND_BEARING_OFFSET_DEG;
+            while (adjustedAngle >= 360.0) adjustedAngle -= 360.0;
+            while (adjustedAngle < 0.0) adjustedAngle += 360.0;
+
+            // Extract talker ID (e.g., "II" from "$IIMWV")
+            String talker = windSerialRxBuf.substring(1, 3);
+            
+            // Rebuild sentence body without checksum
+            char bodyBuf[64];
+            snprintf(bodyBuf, sizeof(bodyBuf), "%sMWV,%.1f,%s,%s,%s,%s",
+                     talker.c_str(), adjustedAngle, refStr.c_str(), speedStr.c_str(), unitStr.c_str(), statusStr.length() ? statusStr.c_str() : "A");
+
+            // Calculate new checksum
+            uint8_t cksum = calculateNmeaChecksum(bodyBuf);
+            
+            // Assemble final sentence
+            char finalBuf[80];
+            snprintf(finalBuf, sizeof(finalBuf), "$%s*%02X", bodyBuf, cksum);
+            broadcastSentence = String(finalBuf);
+          }
+        }
+
+        windLastMsg = broadcastSentence;
+        processNmeaSentence(windSerialRxBuf); // Process raw or adjusted locally
+
+        // Broadcast adjusted sentence via UDP on port 10110
+        udpNmea.beginPacket(IPAddress(255, 255, 255, 255), NMEA_UDP_PORT);
+        udpNmea.print(broadcastSentence);
+        udpNmea.print("\r\n");
+        udpNmea.endPacket();
+      }
+      windSerialRxBuf = "";
+    } else {
+      windSerialRxBuf += c;
+      if (windSerialRxBuf.length() > 256) windSerialRxBuf = "";
     }
   }
 }
@@ -614,6 +727,36 @@ void pollTemps() {
   tempLatest.lastUpdate = now;
   tempLatest.valid = true;
   tempConversionPending = false;
+
+  // -----------------------------------------------------------------
+  // Broadcast Temperatures via NMEA 0183 XDR Sentence over UDP (10110)
+  // -----------------------------------------------------------------
+  char bodyBuf[96];
+  int pos = snprintf(bodyBuf, sizeof(bodyBuf), "IIXDR");
+  bool addedAny = false;
+
+  if (tempLatest.celsius[0] != DEVICE_DISCONNECTED_C) {
+    pos += snprintf(bodyBuf + pos, sizeof(bodyBuf) - pos, ",C,%.1f,C,Cabin1", tempLatest.celsius[0]);
+    addedAny = true;
+  }
+  if (tempLatest.celsius[1] != DEVICE_DISCONNECTED_C) {
+    pos += snprintf(bodyBuf + pos, sizeof(bodyBuf) - pos, ",C,%.1f,C,Cabin2", tempLatest.celsius[1]);
+    addedAny = true;
+  }
+  if (tempLatest.celsius[2] != DEVICE_DISCONNECTED_C) {
+    pos += snprintf(bodyBuf + pos, sizeof(bodyBuf) - pos, ",C,%.1f,C,Outside", tempLatest.celsius[2]);
+    addedAny = true;
+  }
+
+  if (addedAny) {
+    uint8_t cksum = calculateNmeaChecksum(bodyBuf);
+    char finalBuf[128];
+    snprintf(finalBuf, sizeof(finalBuf), "$%s*%02X\r\n", bodyBuf, cksum);
+
+    udpNmea.beginPacket(IPAddress(255, 255, 255, 255), NMEA_UDP_PORT);
+    udpNmea.print(finalBuf);
+    udpNmea.endPacket();
+  }
 }
 
 const char* chargeStateName(uint8_t state) {
@@ -622,7 +765,7 @@ const char* chargeStateName(uint8_t state) {
     case CHARGER_LOW_POWER:        return "Low power";
     case CHARGER_FAULT:            return "Fault";
     case CHARGER_BULK:             return "Bulk";
-    case CHARGER_ABSORPTION:       return "Absorption";
+    case CHARGER_ABSORPTION:       return "Abs";
     case CHARGER_FLOAT:            return "Float";
     case CHARGER_STORAGE:          return "Storage";
     case CHARGER_EQUALIZE:         return "Equalize";
@@ -677,14 +820,14 @@ void saveSolar30dHistory() {
   prefs.end();
 }
 
-// Static holders to track peak yield reached throughout the current day
 static float portDailyPeakYieldAh = 0.0f;
 static float stbdDailyPeakYieldAh = 0.0f;
 
 void pollSolar30dHistory() {
-  if (!gpsTimeValid) return;
+  // Use either GPS time or fallback to system time if valid
+  time_t nowEpoch = time(nullptr);
+  if (nowEpoch < 1700000000) return;
 
-  // Continuously track the highest yield reached today before midnight reset
   if (solarPortLatest.valid && solarPortLatest.data.batteryVoltage > 0) {
     float portAh = (float)solarPortLatest.data.yieldToday / solarPortLatest.data.batteryVoltage;
     if (portAh > portDailyPeakYieldAh) portDailyPeakYieldAh = portAh;
@@ -694,7 +837,6 @@ void pollSolar30dHistory() {
     if (stbdAh > stbdDailyPeakYieldAh) stbdDailyPeakYieldAh = stbdAh;
   }
 
-  time_t nowEpoch = time(nullptr);
   struct tm localTm;
   localtime_r(&nowEpoch, &localTm);
 
@@ -705,7 +847,6 @@ void pollSolar30dHistory() {
     return;
   }
 
-  // Midnight Rollover
   if (currentLocalDay != lastEpochDay) {
     uint32_t localEpochDay = (uint32_t)((nowEpoch - 28800L) / 86400L);
 
@@ -713,7 +854,7 @@ void pollSolar30dHistory() {
       localEpochDay,
       (float)solarMaxCurrentLast10h(solarPortHistoryTracker, millis()),
       (float)solarMaxCurrentLast10h(solarStbdHistoryTracker, millis()),
-      portDailyPeakYieldAh, // Log stored peak yield
+      portDailyPeakYieldAh,
       stbdDailyPeakYieldAh
     };
 
@@ -728,7 +869,6 @@ void pollSolar30dHistory() {
 
     saveSolar30dHistory();
     
-    // Reset trackers for the new day
     portDailyPeakYieldAh = 0.0f;
     stbdDailyPeakYieldAh = 0.0f;
     lastEpochDay = currentLocalDay;
@@ -760,7 +900,6 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 20px 0; text-align:center; }
   .wrap { max-width: 1000px; margin: 0 auto; }
 
-  /* ---------- Flow diagram ---------- */
   .flow-card {
     background: var(--card); border: 1px solid var(--border); border-radius: 16px;
     padding: 20px; margin-bottom: 20px;
@@ -798,7 +937,6 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   .flow-node.battery.discharging .amps { color: var(--bad); }
   .flow-node.battery .dir-arrow { font-size: 0.85rem; margin-right: 2px; }
 
-  /* ---------- Detail cards ---------- */
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; }
   .card h2, .card h1 { margin: 0 0 4px 0; font-size: 1.05rem; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -824,7 +962,6 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
 
   .footer { text-align: center; color: var(--muted); font-size: 0.75rem; margin-top: 24px; }
 
-  /* ---------- GPS status bar ---------- */
   .status-bar {
     display: flex; align-items: center; justify-content: center; gap: 18px;
     flex-wrap: wrap; margin: 0 0 18px 0; font-size: 0.85rem;
@@ -832,6 +969,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   .status-pill {
     font-weight: 700; letter-spacing: 0.03em; color: var(--muted);
     padding: 3px 10px; border-radius: 8px; border: 1px solid var(--border);
+    display: inline-block;
   }
   .status-pill.ok   { color: var(--accent); border-color: var(--accent); }
   .status-pill.bad   { color: var(--bad); border-color: var(--bad); }
@@ -843,8 +981,9 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   <h1>&#9889; Victron Monitor</h1>
 
   <div class="status-bar">
-    <span class="status-pill" id="gps-pill">GPS</span>
+    <a href="/nmea" style="color: inherit; text-decoration: none;"><span class="status-pill" id="gps-pill">GPS</span></a>
     <span class="status-pill" id="ais-pill">AIS</span>
+    <a href="/wind" style="color: inherit; text-decoration: none;"><span class="status-pill" id="wind-speed-pill">WIND: -- kt</span></a>
     <span class="status-pill" id="gps-time-text">--:--:-- --</span>
   </div>
 
@@ -904,7 +1043,6 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
         <div class="label">Alarms</div><div class="value" id="shunt-alarms">&mdash;</div>
       </div>
 
-      <!-- Sunrise / Sunset Status Indicator -->
       <div class="section-label" style="border-top: 1px solid var(--border); padding-top: 16px; margin-top: 16px;">
         <h2 style="margin: 0;">
           <span class="header-title">
@@ -969,8 +1107,6 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   <div class="footer">Auto-refreshing every 2s &middot; 192.168.8.66 &middot; <span id="sys-stats">uptime &mdash;</span></div>
 </div>
 
-
-
 <script>
 function ageStr(ms) {
   if (ms == null) return "no data yet";
@@ -1009,18 +1145,18 @@ async function refresh() {
 
     setDot("shunt-dot", d.shunt.valid, d.shunt.ageMs);
     document.getElementById("shunt-age").textContent = ageStr(d.shunt.valid ? d.shunt.ageMs : null);
-   if (d.shunt.valid) {
-     const voltageEl = document.getElementById("shunt-voltage");
-     const voltageV = d.shunt.voltage;
-     voltageEl.textContent = voltageV.toFixed(2) + " V";
+    if (d.shunt.valid) {
+      const voltageEl = document.getElementById("shunt-voltage");
+      const voltageV = d.shunt.voltage;
+      voltageEl.textContent = voltageV.toFixed(2) + " V";
 
-  if (voltageV < 12.9) {
-    voltageEl.style.color = "var(--bad)";      // Red
-  } else if (voltageV < 13.0) {
-    voltageEl.style.color = "var(--accent2)";  // Yellow / Orange
-  } else {
-    voltageEl.style.color = "var(--text)";     // Default light text
-  }
+      if (voltageV < 12.9) {
+        voltageEl.style.color = "var(--bad)";
+      } else if (voltageV < 13.0) {
+        voltageEl.style.color = "var(--accent2)";
+      } else {
+        voltageEl.style.color = "var(--text)";
+      }
       const currentEl = document.getElementById("shunt-current");
       const currentA = d.shunt.current;
       currentEl.textContent = currentA.toFixed(2) + " A";
@@ -1070,11 +1206,18 @@ async function refresh() {
 
     setPill("gps-pill", d.gps.valid, d.gps.ageMs);
     setPill("ais-pill", d.ais.valid, d.ais.ageMs, 60000);
-    const gpsTimeValid = d.gpsTime.valid && d.gpsTime.ageMs < 15000;
-    setPill("gps-time-text", d.gpsTime.valid, d.gpsTime.ageMs);
-    document.getElementById("gps-time-text").textContent = gpsTimeValid
-      ? d.gpsTime.text
-      : "NO FIX";
+    
+    // Wind Speed Pill (between AIS and time pill)
+    const windPill = document.getElementById("wind-speed-pill");
+    const windValid = d.wind.valid && d.wind.ageMs < 30000;
+    windPill.className = "status-pill " + (windValid ? "ok" : "bad");
+    windPill.textContent = windValid ? `WIND: ${d.wind.speed.toFixed(1)} kt` : "WIND: -- kt";
+
+    const timeValid = d.timeInfo.valid && d.timeInfo.ageMs < 15000;
+    setPill("gps-time-text", d.timeInfo.valid, d.timeInfo.ageMs);
+    document.getElementById("gps-time-text").textContent = timeValid
+      ? d.timeInfo.text
+      : "NO TIME SYNC";
 
     const portOk = d.solarPort && d.solarPort.valid;
     const stbdOk = d.solarStbd && d.solarStbd.valid;
@@ -1189,8 +1332,7 @@ async function refresh() {
 
     if (d.system) {
       const uptimeH = (d.system.uptimeSec / 3600).toFixed(1);
-      document.getElementById("sys-stats").textContent =
-        `uptime ${uptimeH}h`;
+      document.getElementById("sys-stats").textContent = `uptime ${uptimeH}h`;
     }
 
   } catch (e) {
@@ -1203,6 +1345,135 @@ setInterval(refresh, 2000);
 </body>
 </html>
 )HTML";
+
+// ---------------------------------------------------------------------
+// NMEA 0183 UDP Gateway Web Page
+// ---------------------------------------------------------------------
+const char NMEA_PAGE_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NMEA 0183 UDP Gateway</title>
+<style>
+  :root {
+    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
+    --accent: #3ddc84; --bad: #ff5c5c; --border: #24384a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0; }
+  .back-btn {
+    color: var(--muted); text-decoration: none; font-size: 0.9rem;
+    padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card);
+  }
+  .back-btn:hover { color: var(--text); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 20px; }
+  .card h2 { margin: 0 0 12px 0; font-size: 1.05rem; display: flex; align-items: center; justify-content: space-between; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block; }
+  .dot.ok { background: var(--accent); }
+  .dot.stale { background: var(--bad); }
+  .rows { display: grid; grid-template-columns: 1fr auto; row-gap: 10px; column-gap: 12px; }
+  .rows .label { color: var(--muted); font-size: 0.9rem; }
+  .rows .value { font-weight: 600; font-size: 1rem; text-align: right; font-variant-numeric: tabular-nums; }
+  .msg-box {
+    margin-top: 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; font-family: monospace; font-size: 0.85rem; word-break: break-all; color: var(--accent);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>NMEA 0183 UDP Gateway (Port 10110)</h1>
+    <a href="/" class="back-btn">&larr; Dashboard</a>
+  </div>
+  
+  <div class="card">
+    <h2><span><span class="dot" id="gps-dot"></span> GPS (4800 Baud)</span><span id="gps-age" style="font-size:0.8rem; color:var(--muted);">--</span></h2>
+    <div class="rows">
+      <div class="label">Status</div><div class="value" id="gps-status">Waiting...</div>
+      <div class="label">Total Messages</div><div class="value" id="gps-count">0</div>
+    </div>
+    <div class="msg-box" id="gps-last">No messages received yet.</div>
+  </div>
+
+  <div class="card">
+    <h2><span><span class="dot" id="wind-dot"></span> Anemometer (4800 Baud)</span><span id="wind-age" style="font-size:0.8rem; color:var(--muted);">--</span></h2>
+    <div class="rows">
+      <div class="label">Status</div><div class="value" id="wind-status">Waiting...</div>
+      <div class="label">Wind Angle / Speed</div><div class="value" id="wind-reading">--</div>
+      <div class="label">Total Messages</div><div class="value" id="wind-count">0</div>
+    </div>
+    <div class="msg-box" id="wind-last">No messages received yet.</div>
+  </div>
+
+  <div class="card">
+    <h2><span><span class="dot" id="ais-dot"></span> AIS (38400 Baud)</span><span id="ais-age" style="font-size:0.8rem; color:var(--muted);">--</span></h2>
+    <div class="rows">
+      <div class="label">Status</div><div class="value" id="ais-status">Waiting...</div>
+      <div class="label">Total Messages</div><div class="value" id="ais-count">0</div>
+    </div>
+    <div class="msg-box" id="ais-last">No messages received yet.</div>
+  </div>
+</div>
+
+<script>
+function ageStr(ms) {
+  if (ms == null) return "no data";
+  const s = Math.round(ms / 1000);
+  if (s < 5) return "just now";
+  if (s < 60) return s + "s ago";
+  return Math.round(s / 60) + "m ago";
+}
+
+async function refreshNmea() {
+  try {
+    const res = await fetch("/data");
+    const d = await res.json();
+
+    const gpsOk = d.gps.valid && d.gps.ageMs < 15000;
+    document.getElementById("gps-dot").className = "dot " + (!d.gps.valid ? "" : (gpsOk ? "ok" : "stale"));
+    document.getElementById("gps-status").textContent = gpsOk ? "Active" : (d.gps.valid ? "Stale" : "No Signal");
+    document.getElementById("gps-age").textContent = ageStr(d.gps.valid ? d.gps.ageMs : null);
+    document.getElementById("gps-count").textContent = d.gps.msgCount || 0;
+    document.getElementById("gps-last").textContent = d.gps.lastMsg || "No messages received yet.";
+
+    const windOk = d.wind.valid && d.wind.ageMs < 15000;
+    document.getElementById("wind-dot").className = "dot " + (!d.wind.valid ? "" : (windOk ? "ok" : "stale"));
+    document.getElementById("wind-status").textContent = windOk ? "Active" : (d.wind.valid ? "Stale" : "No Signal");
+    document.getElementById("wind-age").textContent = ageStr(d.wind.valid ? d.wind.ageMs : null);
+    document.getElementById("wind-reading").textContent = d.wind.valid ? `${d.wind.angle.toFixed(1)}° (${d.wind.speed.toFixed(1)} ${d.wind.units})` : "No data";
+    document.getElementById("wind-count").textContent = d.wind.msgCount || 0;
+    document.getElementById("wind-last").textContent = d.wind.lastMsg || "No messages received yet.";
+
+    const aisOk = d.ais.valid && d.ais.ageMs < 60000;
+    document.getElementById("ais-dot").className = "dot " + (!d.ais.valid ? "" : (aisOk ? "ok" : "stale"));
+    document.getElementById("ais-status").textContent = aisOk ? "Active" : (d.ais.valid ? "Stale" : "No Signal");
+    document.getElementById("ais-age").textContent = ageStr(d.ais.valid ? d.ais.ageMs : null);
+    document.getElementById("ais-count").textContent = d.ais.msgCount || 0;
+    document.getElementById("ais-last").textContent = d.ais.lastMsg || "No messages received yet.";
+  } catch (e) {
+    console.error(e);
+  }
+}
+refreshNmea();
+setInterval(refreshNmea, 2000);
+</script>
+</body>
+</html>
+)HTML";
+
+void handleNmeaPage() {
+  server.sendHeader("Connection", "close");
+  server.send_P(200, "text/html", NMEA_PAGE_HTML);
+}
 
 // ---------------------------------------------------------------------
 // Common Time Helper
@@ -1365,6 +1636,141 @@ void handleSolarPage() {
 }
 
 // ---------------------------------------------------------------------
+// Rolling 24-hour Wind Speed History & Web Page
+// ---------------------------------------------------------------------
+void pollWindHistory() {
+  if (!windFix.valid) return;
+  uint32_t now = millis();
+  if (lastWind24hSampleAt != 0 && now - lastWind24hSampleAt < WIND_24H_INTERVAL_MS) return;
+  lastWind24hSampleAt = now;
+
+  wind24hHistory[wind24hHead] = { currentTimestamp(), (float)windFix.windSpeed, (float)windFix.windAngle };
+  wind24hHead = (wind24hHead + 1) % WIND_24H_SIZE;
+  if (wind24hCount < WIND_24H_SIZE) wind24hCount++;
+}
+
+char windHistoryBuf[8192];
+
+void handleWindHistory() {
+  int pos = 0;
+  pos += snprintf(windHistoryBuf + pos, sizeof(windHistoryBuf) - pos, "[");
+  int start = (wind24hHead - wind24hCount + WIND_24H_SIZE) % WIND_24H_SIZE;
+  for (int i = 0; i < wind24hCount; i++) {
+    if (pos >= (int)sizeof(windHistoryBuf) - 64) break;
+    int idx = (start + i) % WIND_24H_SIZE;
+    pos += snprintf(windHistoryBuf + pos, sizeof(windHistoryBuf) - pos,
+                     "%s{\"t\":%u,\"s\":%.1f,\"a\":%.1f}",
+                     (i > 0) ? "," : "",
+                     wind24hHistory[idx].timestamp,
+                     wind24hHistory[idx].speed,
+                     wind24hHistory[idx].angle);
+  }
+  pos += snprintf(windHistoryBuf + pos, sizeof(windHistoryBuf) - pos, "]");
+  server.sendHeader("Connection", "close");
+  server.send(200, "application/json", windHistoryBuf);
+}
+
+const char WIND_PAGE_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wind Speed History (24h)</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  :root {
+    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
+    --accent: #3ddc84; --blue: #5b9dff; --border: #24384a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0; }
+  .back-btn {
+    color: var(--muted); text-decoration: none; font-size: 0.9rem;
+    padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card);
+  }
+  .back-btn:hover { color: var(--text); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>Wind Speed (Last 24 Hours)</h1>
+    <a href="/" class="back-btn">&larr; Dashboard</a>
+  </div>
+  <div class="card">
+    <canvas id="windChart" height="120"></canvas>
+  </div>
+</div>
+
+<script>
+let windChart;
+function fmtTime(ts) {
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+}
+async function loadHistory() {
+  try {
+    const r = await fetch('/wind-history');
+    const data = await r.json();
+    const labels = data.map(p => fmtTime(p.t));
+    const speeds = data.map(p => p.s);
+
+    if (!windChart) {
+      windChart = new Chart(document.getElementById('windChart'), {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [{
+            label: 'Wind Speed (kt)',
+            data: speeds,
+            borderColor: '#5b9dff',
+            backgroundColor: 'rgba(91, 157, 255, 0.1)',
+            fill: true,
+            tension: 0.3,
+            pointRadius: 0
+          }]
+        },
+        options: {
+          responsive: true,
+          scales: {
+            x: { ticks: { color: '#8ea0b3', maxTicksLimit: 12 } },
+            y: { ticks: { color: '#8ea0b3' }, beginAtZero: true }
+          },
+          plugins: {
+            legend: { labels: { color: '#e8eef4' } }
+          }
+        }
+      });
+    } else {
+      windChart.data.labels = labels;
+      windChart.data.datasets[0].data = speeds;
+      windChart.update();
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+loadHistory();
+setInterval(loadHistory, 60000);
+</script>
+</body>
+</html>
+)HTML";
+
+void handleWindPage() {
+  server.sendHeader("Connection", "close");
+  server.send_P(200, "text/html", WIND_PAGE_HTML);
+}
+
+// ---------------------------------------------------------------------
 // 30-Day Solar Yield & Peak Current Web Page & Endpoint
 // ---------------------------------------------------------------------
 char solar30dBuf[4096];
@@ -1502,11 +1908,10 @@ void handleYieldPage() {
 }
 
 // ---------------------------------------------------------------------
-// Rolling 24-hour Battery Shunt Current History (10-min interval averaging)
+// Rolling 24-hour Battery Shunt Current History
 // ---------------------------------------------------------------------
 void pollShuntHistory() {
   uint32_t now = millis();
-  
   if (lastShunt24hSampleAt != 0 && now - lastShunt24hSampleAt < SHUNT_24H_INTERVAL_MS) return;
   lastShunt24hSampleAt = now;
 
@@ -1812,7 +2217,7 @@ void handleRoot() {
 
 void handleData() {
   uint32_t now = millis();
-  char buf[2800];
+  char buf[3400];
 
   double tankMaxPct = tankLevelMaxLast1h(now);
   bool tankMaxValid = tankMaxPct >= 0;
@@ -1820,19 +2225,29 @@ void handleData() {
   char tankMaxPctStr[16] = "null";
   if (tankMaxValid) snprintf(tankMaxPctStr, sizeof(tankMaxPctStr), "%.1f", tankMaxPct);
 
-  char gpsTimeStr[40] = "";
-  if (gpsTimeValid) {
-    time_t nowEpoch = time(nullptr);
+  // Time formatting (Prefers GPS time if valid/recent, falls back to NTP/system time)
+  char timeStr[40] = "";
+  bool timeValid = false;
+  uint32_t timeAgeMs = 0;
+
+  time_t nowEpoch = time(nullptr);
+  if (nowEpoch > 1700000000) {
     struct tm localTm;
     localtime_r(&nowEpoch, &localTm);
-    strftime(gpsTimeStr, sizeof(gpsTimeStr), "%I:%M:%S %p", &localTm);
+    strftime(timeStr, sizeof(timeStr), "%I:%M:%S %p", &localTm);
+    timeValid = true;
+    if (gpsTimeValid) {
+      timeAgeMs = now - gpsTimeLastSet;
+    } else {
+      // Synced via NTP or fallback
+      timeAgeMs = 0; 
+    }
   }
 
   char dawnStr[16] = "null", riseStr[16] = "null", setStr[16] = "null", duskStr[16] = "null";
   bool sunValid = false;
-  if (gpsFix.valid && gpsTimeValid) {
-    time_t nowUtc = time(nullptr);
-    SunTimes st = calculateSunTimes(gpsFix.lat, gpsFix.lon, nowUtc);
+  if (gpsFix.valid && timeValid) {
+    SunTimes st = calculateSunTimes(gpsFix.lat, gpsFix.lon, nowEpoch);
     if (st.valid) {
       struct tm t;
       localtime_r(&st.civilDawn, &t); strftime(dawnStr, sizeof(dawnStr), "\"%I:%M %p\"", &t);
@@ -1872,9 +2287,10 @@ void handleData() {
         "\"maxCurrent10h\":%.3f"
       "},"
       "\"temps\":{\"valid\":%s,\"ageMs\":%lu,\"cabin1C\":%s,\"cabin2C\":%s,\"outsideC\":%s},"
-      "\"gps\":{\"valid\":%s,\"ageMs\":%lu},"
-      "\"ais\":{\"valid\":%s,\"ageMs\":%lu},"
-      "\"gpsTime\":{\"valid\":%s,\"ageMs\":%lu,\"text\":\"%s\"},"
+      "\"gps\":{\"valid\":%s,\"ageMs\":%lu,\"msgCount\":%lu,\"lastMsg\":\"%s\"},"
+      "\"wind\":{\"valid\":%s,\"ageMs\":%lu,\"msgCount\":%lu,\"angle\":%.1f,\"speed\":%.1f,\"units\":\"%c\",\"lastMsg\":\"%s\"},"
+      "\"ais\":{\"valid\":%s,\"ageMs\":%lu,\"msgCount\":%lu,\"lastMsg\":\"%s\"},"
+      "\"timeInfo\":{\"valid\":%s,\"ageMs\":%lu,\"text\":\"%s\"},"
       "\"heater\":{\"valid\":%s,\"ageMs\":%lu,\"rateLph\":%.2f,\"todayLiters\":%.3f,\"totalLiters\":%.3f,\"pulses\":%lu,"
         "\"tankValid\":%s,\"tankStale\":%s,\"tankCapacityLiters\":%.1f,"
         "\"tankMaxPct1h\":%s"
@@ -1912,11 +2328,22 @@ void handleData() {
     cabin1Str, cabin2Str, outsideStr,
     gpsLinkStatus.everSeen ? "true" : "false",
     (unsigned long)(gpsLinkStatus.everSeen ? now - gpsLinkStatus.lastSentence : 0),
+    (unsigned long)gpsMsgCount,
+    gpsLastMsg.c_str(),
+    windLinkStatus.everSeen ? "true" : "false",
+    (unsigned long)(windLinkStatus.everSeen ? now - windLinkStatus.lastSentence : 0),
+    (unsigned long)windMsgCount,
+    windFix.windAngle,
+    windFix.windSpeed,
+    windFix.units,
+    windLastMsg.c_str(),
     aisLinkStatus.everSeen ? "true" : "false",
     (unsigned long)(aisLinkStatus.everSeen ? now - aisLinkStatus.lastByte : 0),
-    gpsTimeValid ? "true" : "false",
-    (unsigned long)(gpsTimeValid ? now - gpsTimeLastSet : 0),
-    gpsTimeStr,
+    (unsigned long)aisMsgCount,
+    aisLastMsg.c_str(),
+    timeValid ? "true" : "false",
+    (unsigned long)timeAgeMs,
+    timeStr,
     heaterLatest.valid ? "true" : "false",
     (unsigned long)(heaterLatest.valid ? now - heaterLatest.lastUpdate : 0),
     heaterLatest.rateLph,
@@ -1982,6 +2409,9 @@ void setup() {
   server.on("/shunt-history", handleShuntHistory);
   server.on("/temps", handleTempsPage);
   server.on("/temps-history", handleTempsHistory);
+  server.on("/wind", handleWindPage);
+  server.on("/wind-history", handleWindHistory);
+  server.on("/nmea", handleNmeaPage);
 
   victron.setMinInterval(100);
 
@@ -2012,12 +2442,29 @@ void setup() {
   Serial.print("Hostname: ");
   Serial.println(DEVICE_HOSTNAME);
 
-  setenv("TZ", "PDT7", 1);
+  // Configure NTP backup (pool.ntp.org / time.nist.gov)
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+
+  // Set TZ AFTER configTime() - configTime() overwrites TZ with UTC
+  setenv("TZ", "MST7", 1);
   tzset();
 
   #if !defined(CONFIG_IDF_TARGET_ESP32S3)
   esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
   #endif
+
+  // Initialize Local NMEA Hardware Serials
+  SerialGPS.begin(4800, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  Serial.printf("GPS Serial initialized on RX:%d TX:%d at 4800 baud\n", GPS_RX_PIN, GPS_TX_PIN);
+
+  SerialWind.begin(4800, SERIAL_8N1, WIND_RX_PIN, WIND_TX_PIN);
+  Serial.printf("Wind Serial initialized on RX:%d TX:%d at 4800 baud\n", WIND_RX_PIN, WIND_TX_PIN);
+
+  SerialAIS.begin(38400, SERIAL_8N1, AIS_RX_PIN, AIS_TX_PIN);
+  Serial.printf("AIS Serial initialized on RX:%d TX:%d at 38400 baud\n", AIS_RX_PIN, AIS_TX_PIN);
+
+  udpNmea.begin(NMEA_UDP_PORT);
+  Serial.println("NMEA UDP broadcast initialized on port 10110.");
 
   victron.begin(5);
   victron.setCallback(onVictronData);
@@ -2026,12 +2473,6 @@ void setup() {
   victron.addDevice("Port Solar", SOLAR_PORT_MAC, SOLAR_PORT_KEY, DEVICE_TYPE_SOLAR_CHARGER);
   victron.addDevice("Starboard Solar", SOLAR_STBD_MAC, SOLAR_STBD_KEY, DEVICE_TYPE_SOLAR_CHARGER);
   victron.addDevice("Battery Shunt", SHUNT_MAC, SHUNT_KEY, DEVICE_TYPE_BATTERY_MONITOR);
-
-  Serial.printf("Connecting to GPS TCP endpoint %s:%d...\n", GPS_HOST, GPS_PORT);
-  gpsClient.connect(GPS_HOST, GPS_PORT);
-
-  Serial.printf("Connecting to AIS TCP endpoint %s:%d...\n", AIS_HOST, AIS_PORT);
-  aisClient.connect(AIS_HOST, AIS_PORT);
 
   telemetryUdp.begin(TELEMETRY_UDP_PORT);
   Serial.print("Listening for heater/icebox telemetry on UDP:");
@@ -2076,8 +2517,9 @@ void loop() {
   esp_task_wdt_reset();
   maintainWiFi();
 
-  pollGpsTcp();
-  pollAisTcp();
+  pollGpsSerial();
+  pollWindSerial();
+  pollAisSerial();
 
   victron.loop();
   pollTelemetry();
@@ -2086,5 +2528,6 @@ void loop() {
   pollSolar30dHistory();
   pollShuntHistory();
   pollTempHistory();
+  pollWindHistory();
   server.handleClient();
 }
