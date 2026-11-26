@@ -2,7 +2,7 @@
 //
 // Scans Victron BLE advertisements, reads local GPS (4800 baud), Anemometer (4800 baud) 
 // & AIS (38400 baud) via MAX3232 RS232-TTL adapters, broadcasts NMEA data via UDP port 10110,
-// and serves a live dashboard and NMEA gateway webpage.
+// fetches CHS tide data based on GPS location, and serves a live dashboard & NMEA gateway webpage.
 
 #include <Arduino.h>
 #include <string.h>  // strstr, strncmp - used by jsonNumberField/jsonBoolField
@@ -10,13 +10,18 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <WiFiClient.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
+#include <ArduinoOTA.h>
+#include <Update.h>
 #include <time.h>
 #include <sys/time.h>
 #include <Preferences.h>
 #include "VictronBLE.h"
 #include "esp_bt.h" // esp_bt_controller_mem_release() - see setup(), frees unused Classic BT RAM
 #include <esp_task_wdt.h> // task watchdog - see setup()/loop(), auto-reboots on a stuck loop()
+#include <esp_system.h> // esp_reset_reason() - shown on the /tides page
 #include <esp_log.h> // esp_log_level_set() - see setup(), silences ESP-IDF component logging (WiFi/BLE/lwIP)
 #include "secrets.h" // WIFI_SSID/PASSWORD, SOLAR_PORT_MAC/KEY, SOLAR_STBD_MAC/KEY, SHUNT_MAC/KEY
 #include <OneWire.h>
@@ -43,6 +48,7 @@ HardwareSerial SerialWind(0);
 // Anemometer bearing calibration offset in degrees (-180.0 to 180.0)
 // Adjust this value to compensate for physical mounting alignment.
 const double WIND_BEARING_OFFSET_DEG = 175.0;
+const double MAG_BEARING_OFFSET_DEG = -43.0;
 
 WiFiUDP udpNmea;
 const uint16_t NMEA_UDP_PORT = 10110;
@@ -185,6 +191,414 @@ SunTimes calculateSunTimes(double lat, double lon, time_t epochUtc) {
 }
 
 // ---------------------------------------------------------------------
+// Canadian Hydrographic Service (CHS) IWLS Tide Data
+// ---------------------------------------------------------------------
+struct TideCurvePoint {
+  uint32_t timestamp;
+  float heightM;
+};
+
+struct TideEvent {
+  uint32_t timestamp;
+  float heightM;
+  bool isHigh;
+};
+
+const int TIDE_CURVE_MAX = 112; // ~28 hours at 15-min intervals
+const int TIDE_EVENTS_MAX = 12;
+
+struct {
+  bool valid = false;
+  uint32_t lastFetchMs = 0;
+  uint32_t lastAttemptMs = 0;
+  char stationId[32] = "";
+  char stationName[64] = "";
+  double stationLat = 0.0;
+  double stationLon = 0.0;
+  double stationDistKm = 0.0;
+  double queryLat = 0.0;
+  double queryLon = 0.0;
+
+  TideCurvePoint curve[TIDE_CURVE_MAX];
+  int curveCount = 0;
+
+  TideEvent events[TIDE_EVENTS_MAX];
+  int eventCount = 0;
+} tideData;
+
+const uint32_t TIDE_REFRESH_INTERVAL_MS = 30UL * 60 * 1000UL; // 30 minutes
+const uint32_t TIDE_RETRY_INTERVAL_MS   = 2UL * 60 * 1000UL;  // 2 minutes on failure
+const double   TIDE_STATION_MOVED_KM    = 10.0;               // Re-resolve nearest station if moved > 10 km
+
+// Human-readable status of the tide pipeline. Shown on the /tides page because the
+// USB serial console is unusable (UART0 is reassigned to the anemometer in setup()).
+char tideStatus[320] = "boot - tide task not run yet";
+#define TIDE_STATUS(...) snprintf(tideStatus, sizeof(tideStatus), __VA_ARGS__)
+
+const char* resetReasonName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "power-on";
+    case ESP_RST_SW:        return "software restart";
+    case ESP_RST_PANIC:     return "PANIC / crash";
+    case ESP_RST_INT_WDT:   return "interrupt watchdog";
+    case ESP_RST_TASK_WDT:  return "task watchdog";
+    case ESP_RST_WDT:       return "other watchdog";
+    case ESP_RST_BROWNOUT:  return "brownout";
+    case ESP_RST_DEEPSLEEP: return "deep sleep wake";
+    default:                return "other/unknown";
+  }
+}
+
+double haversineKm(double lat1, double lon1, double lat2, double lon2) {
+  const double R = 6371.0;
+  double dLat = (lat2 - lat1) * M_PI / 180.0;
+  double dLon = (lon2 - lon1) * M_PI / 180.0;
+  double a = sin(dLat / 2.0) * sin(dLat / 2.0) +
+             cos(lat1 * M_PI / 180.0) * cos(lat2 * M_PI / 180.0) *
+             sin(dLon / 2.0) * sin(dLon / 2.0);
+  double c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
+  return R * c;
+}
+
+// Parse ISO-8601 UTC timestamp like "2026-11-20T16:30:00Z" into Unix epoch
+time_t parseIso8601Utc(const char* str) {
+  if (!str || strlen(str) < 19) return 0;
+  struct tm t = {};
+  if (sscanf(str, "%4d-%2d-%2dT%2d:%2d:%2d",
+             &t.tm_year, &t.tm_mon, &t.tm_mday,
+             &t.tm_hour, &t.tm_min, &t.tm_sec) != 6) {
+    return 0;
+  }
+  t.tm_year -= 1900;
+  t.tm_mon -= 1;
+  return utcMktime(t);
+}
+
+void formatIso8601Utc(time_t epoch, char* out, size_t outSize) {
+  struct tm tmUtc;
+  gmtime_r(&epoch, &tmUtc);
+  snprintf(out, outSize, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+           tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+           tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+}
+
+// Find nearest CHS IWLS station from GPS coordinates by streaming the station list
+bool resolveNearestChsStation(double lat, double lon) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(15000);
+
+  HTTPClient http;
+  http.useHTTP10(true);  // no chunked encoding, so the raw stream is clean JSON
+  http.setConnectTimeout(8000);  // keep < 20 s task watchdog even if the GET stalls
+  http.setTimeout(8000);
+
+  // CHS IWLS stations endpoint, filtered to stations with water level predictions
+  // (add &chs-region-code=PAC to restrict to the BC coast)
+  const char* url = "https://api-iwls.dfo-mpo.gc.ca/api/v1/stations?time-series-code=wlp";
+  if (!http.begin(client, url)) {
+    Serial.println("[TIDE] Failed to begin station lookup HTTP");
+    TIDE_STATUS("station lookup: http.begin failed");
+    return false;
+  }
+
+  esp_task_wdt_reset();
+  int httpCode = http.GET();
+  esp_task_wdt_reset();
+
+  if (httpCode != HTTP_CODE_OK) {
+    Serial.printf("[TIDE] Station lookup HTTP error: %d\n", httpCode);
+    {
+      // -1 = TCP/TLS connect failed. Work out whether it is DNS, no internet, or TLS/heap.
+      char tlsErr[96] = "";
+      client.lastError(tlsErr, sizeof(tlsErr));
+      IPAddress dnsIp;
+      bool dnsOk = WiFi.hostByName("api-iwls.dfo-mpo.gc.ca", dnsIp) == 1;
+      TIDE_STATUS("lookup HTTP %d (%s); dns=%s %s; heap free=%u maxblk=%u psram=%u; tls=[%s]",
+                  httpCode, HTTPClient::errorToString(httpCode).c_str(),
+                  dnsOk ? "ok" : "FAIL", dnsOk ? dnsIp.toString().c_str() : "",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+                  (unsigned)ESP.getPsramSize(), tlsErr);
+    }
+    http.end();
+    return false;
+  }
+
+  WiFiClient* stream = http.getStreamPtr();
+  double bestDist = 1e9;
+  char bestId[32] = "";
+  char bestName[64] = "";
+  double bestLat = 0.0, bestLon = 0.0;
+
+  // Stream object-by-object so we never allocate the entire JSON array in RAM
+  String obj = "";
+  int depth = 0;
+  bool inString = false;
+  bool escaped = false;
+  uint32_t startMs = millis();
+
+  while (http.connected() || stream->available()) {
+    if (millis() - startMs > 25000) break;
+    esp_task_wdt_reset();
+
+    if (!stream->available()) {
+      delay(2);
+      continue;
+    }
+
+    char c = (char)stream->read();
+    if (escaped) {
+      escaped = false;
+      if (depth > 0) obj += c;
+      continue;
+    }
+    if (c == '\\' && inString) {
+      escaped = true;
+      if (depth > 0) obj += c;
+      continue;
+    }
+    if (c == '"') {
+      inString = !inString;
+    }
+
+    if (!inString) {
+      if (c == '{') {
+        if (depth == 0) obj = "";
+        depth++;
+      }
+    }
+
+    if (depth > 0) {
+      obj += c;
+    }
+
+    if (!inString && c == '}') {
+      depth--;
+      if (depth == 0 && obj.length() > 20) {
+        // Check if station has wlp (water level prediction) time series
+        if (obj.indexOf("\"wlp\"") >= 0) {
+          int idPos = obj.indexOf("\"id\":\"");
+          int namePos = obj.indexOf("\"officialName\":\"");
+          int latPos = obj.indexOf("\"latitude\":");
+          int lonPos = obj.indexOf("\"longitude\":");
+
+          if (idPos >= 0 && namePos >= 0 && latPos >= 0 && lonPos >= 0) {
+            idPos += 6;
+            int idEnd = obj.indexOf('"', idPos);
+            namePos += 16;
+            int nameEnd = obj.indexOf('"', namePos);
+
+            double sLat = strtod(obj.c_str() + latPos + 11, nullptr);
+            double sLon = strtod(obj.c_str() + lonPos + 12, nullptr);
+
+            if (idEnd > idPos && nameEnd > namePos && (sLat != 0.0 || sLon != 0.0)) {
+              double dist = haversineKm(lat, lon, sLat, sLon);
+              if (dist < bestDist) {
+                bestDist = dist;
+                String idStr = obj.substring(idPos, idEnd);
+                String nameStr = obj.substring(namePos, nameEnd);
+                strncpy(bestId, idStr.c_str(), sizeof(bestId) - 1);
+                bestId[sizeof(bestId) - 1] = '\0';
+                strncpy(bestName, nameStr.c_str(), sizeof(bestName) - 1);
+                bestName[sizeof(bestName) - 1] = '\0';
+                bestLat = sLat;
+                bestLon = sLon;
+              }
+            }
+          }
+        }
+        obj = "";
+      }
+    }
+  }
+
+  http.end();
+
+  if (bestId[0] != '\0') {
+    strncpy(tideData.stationId, bestId, sizeof(tideData.stationId));
+    strncpy(tideData.stationName, bestName, sizeof(tideData.stationName));
+    tideData.stationLat = bestLat;
+    tideData.stationLon = bestLon;
+    tideData.stationDistKm = bestDist;
+    tideData.queryLat = lat;
+    tideData.queryLon = lon;
+    Serial.printf("[TIDE] Nearest CHS station: %s (%s) - %.1f km away\n",
+                  tideData.stationName, tideData.stationId, tideData.stationDistKm);
+    TIDE_STATUS("station %s found (%.1f km), fetching tide data", tideData.stationName, tideData.stationDistKm);
+    return true;
+  }
+
+  Serial.println("[TIDE] No CHS station found with wlp series");
+  TIDE_STATUS("station list downloaded but no wlp station could be parsed (timeout or bad JSON)");
+  return false;
+}
+
+bool fetchChsSeries(const char* stationId, const char* seriesCode, time_t fromEpoch, time_t toEpoch, String& outBody) {
+  char fromStr[32], toStr[32];
+  formatIso8601Utc(fromEpoch, fromStr, sizeof(fromStr));
+  formatIso8601Utc(toEpoch, toStr, sizeof(toStr));
+
+  char url[300];
+  if (strcmp(seriesCode, "wlp") == 0) {
+    snprintf(url, sizeof(url),
+             "https://api-iwls.dfo-mpo.gc.ca/api/v1/stations/%s/data?time-series-code=%s&from=%s&to=%s&resolution=FIFTEEN_MINUTES",
+             stationId, seriesCode, fromStr, toStr);
+  } else {
+    snprintf(url, sizeof(url),
+             "https://api-iwls.dfo-mpo.gc.ca/api/v1/stations/%s/data?time-series-code=%s&from=%s&to=%s",
+             stationId, seriesCode, fromStr, toStr);
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(8000);
+
+  HTTPClient http;
+  http.setConnectTimeout(8000);  // keep < 20 s task watchdog
+  http.setTimeout(8000);
+
+  if (!http.begin(client, url)) {
+    TIDE_STATUS("%s fetch: http.begin failed", seriesCode);
+    return false;
+  }
+
+  esp_task_wdt_reset();
+  int code = http.GET();
+  esp_task_wdt_reset();
+
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("[TIDE] Fetch %s HTTP error: %d\n", seriesCode, code);
+    TIDE_STATUS("%s fetch HTTP error %d (%s)", seriesCode, code, HTTPClient::errorToString(code).c_str());
+    http.end();
+    return false;
+  }
+
+  outBody = http.getString();
+  http.end();
+  if (outBody.length() <= 2) {
+    TIDE_STATUS("%s fetch: empty body (%u bytes, heap %u)", seriesCode,
+                (unsigned)outBody.length(), (unsigned)ESP.getFreeHeap());
+  }
+  return outBody.length() > 2;
+}
+
+void parseChsCurveJson(const String& json) {
+  tideData.curveCount = 0;
+  const char* p = json.c_str();
+  while ((p = strstr(p, "\"eventDate\":\"")) != nullptr && tideData.curveCount < TIDE_CURVE_MAX) {
+    p += 13;
+    time_t ts = parseIso8601Utc(p);
+    const char* valPtr = strstr(p, "\"value\":");
+    if (!valPtr) break;
+    float val = (float)strtod(valPtr + 8, nullptr);
+    if (ts > 1700000000) {
+      tideData.curve[tideData.curveCount].timestamp = (uint32_t)ts;
+      tideData.curve[tideData.curveCount].heightM = val;
+      tideData.curveCount++;
+    }
+    p = valPtr + 8;
+  }
+}
+
+void parseChsHiloJson(const String& json) {
+  tideData.eventCount = 0;
+  const char* p = json.c_str();
+  while ((p = strstr(p, "\"eventDate\":\"")) != nullptr && tideData.eventCount < TIDE_EVENTS_MAX) {
+    p += 13;
+    time_t ts = parseIso8601Utc(p);
+    const char* valPtr = strstr(p, "\"value\":");
+    if (!valPtr) break;
+    float val = (float)strtod(valPtr + 8, nullptr);
+
+    if (ts > 1700000000) {
+      tideData.events[tideData.eventCount].timestamp = (uint32_t)ts;
+      tideData.events[tideData.eventCount].heightM = val;
+      tideData.events[tideData.eventCount].isHigh = false; // classified below
+      tideData.eventCount++;
+    }
+    p = valPtr + 8;
+  }
+
+  // Classify each event as High or Low by comparing against adjacent events
+  for (int i = 0; i < tideData.eventCount; i++) {
+    if (tideData.eventCount == 1) {
+      tideData.events[i].isHigh = true;
+    } else if (i == 0) {
+      tideData.events[i].isHigh = tideData.events[i].heightM > tideData.events[i + 1].heightM;
+    } else {
+      tideData.events[i].isHigh = tideData.events[i].heightM > tideData.events[i - 1].heightM;
+    }
+  }
+}
+
+void pollTides() {
+  uint32_t nowMs = millis();
+  static uint32_t lastDiagMs = 0;
+  time_t nowEpoch = time(nullptr);
+
+  if (nowMs - lastDiagMs >= 10000UL) {
+    lastDiagMs = nowMs;
+    Serial.printf("[TIDE] diag: gpsFix=%d (%.5f,%.5f) wifi=%d epoch=%ld lastAttempt=%lu valid=%d\n",
+                  gpsFix.valid ? 1 : 0,
+                  gpsFix.lat,
+                  gpsFix.lon,
+                  (WiFi.status() == WL_CONNECTED) ? 1 : 0,
+                  (long)nowEpoch,
+                  (unsigned long)tideData.lastAttemptMs,
+                  tideData.valid ? 1 : 0);
+  }
+
+  if (!gpsFix.valid) { TIDE_STATUS("waiting for GPS fix"); return; }
+  if (WiFi.status() != WL_CONNECTED) { TIDE_STATUS("WiFi not connected"); return; }
+  if (nowEpoch < 1700000000) { TIDE_STATUS("waiting for valid clock (NTP/GPS time)"); return; }
+
+  // Check if we moved significantly from last station query
+  bool movedFar = (tideData.stationId[0] != '\0') &&
+                  (haversineKm(gpsFix.lat, gpsFix.lon, tideData.queryLat, tideData.queryLon) > TIDE_STATION_MOVED_KM);
+
+  if (tideData.valid && !movedFar && (nowMs - tideData.lastFetchMs < TIDE_REFRESH_INTERVAL_MS)) {
+    return;
+  }
+  if (!tideData.valid && tideData.lastAttemptMs != 0 && (nowMs - tideData.lastAttemptMs < TIDE_RETRY_INTERVAL_MS)) {
+    return;
+  }
+
+  tideData.lastAttemptMs = nowMs;
+  TIDE_STATUS("attempt in progress (if this stays and device resets, the fetch crashed)");
+
+  if (tideData.stationId[0] == '\0' || movedFar) {
+    if (!resolveNearestChsStation(gpsFix.lat, gpsFix.lon)) {
+      return;
+    }
+  }
+
+  // Fetch 24h curve (-3h to +21h) and high/low extremes (-6h to +30h)
+  String curveJson, hiloJson;
+  bool okCurve = fetchChsSeries(tideData.stationId, "wlp", nowEpoch - 3 * 3600, nowEpoch + 21 * 3600, curveJson);
+  bool okHilo  = fetchChsSeries(tideData.stationId, "wlp-hilo", nowEpoch - 6 * 3600, nowEpoch + 30 * 3600, hiloJson);
+
+  if (okCurve && okHilo) {
+    parseChsCurveJson(curveJson);
+    parseChsHiloJson(hiloJson);
+    Serial.printf("[TIDE] parsed curve=%d hilo=%d (bodies %u / %u bytes)\n",
+                  tideData.curveCount, tideData.eventCount,
+                  (unsigned)curveJson.length(), (unsigned)hiloJson.length());
+    TIDE_STATUS("parsed curve=%d hilo=%d (bodies %u/%u bytes)",
+                tideData.curveCount, tideData.eventCount,
+                (unsigned)curveJson.length(), (unsigned)hiloJson.length());
+    if (tideData.curveCount > 0 && tideData.eventCount > 0) {
+      tideData.valid = true;
+      tideData.lastFetchMs = millis();
+      Serial.printf("[TIDE] Updated %s: %d curve pts, %d hilo events\n",
+                    tideData.stationName, tideData.curveCount, tideData.eventCount);
+    }
+  } else {
+    Serial.printf("[TIDE] fetch failed: curve=%d hilo=%d heap=%u\n",
+                  okCurve ? 1 : 0, okHilo ? 1 : 0, (unsigned)ESP.getFreeHeap());
+  }
+}
+
+// ---------------------------------------------------------------------
 // 24-Hour History Structures & Global Variables
 // ---------------------------------------------------------------------
 const uint32_t SOLAR_24H_INTERVAL_MS = 10UL * 60 * 1000UL;
@@ -230,16 +644,18 @@ const uint32_t WIND_24H_INTERVAL_MS = 10UL * 60 * 1000UL;
 const int WIND_24H_SIZE = 144;
 struct WindHistoryPoint {
   uint32_t timestamp;
-  float speed;
+  float speed;     // Instantaneous wind speed at sample time
+  float maxSpeed;  // Peak gust recorded during the 10-minute interval
   float angle;
 };
 WindHistoryPoint wind24hHistory[WIND_24H_SIZE];
 int wind24hHead = 0;
 int wind24hCount = 0;
 uint32_t lastWind24hSampleAt = 0;
+float windIntervalMaxSpeed = 0.0f;
 
 // ---------------------------------------------------------------------
-// Persistent 30-Day Solar Yield & Daily Peak Storage (NVS)
+// Persistent 30-Day Solar & Engine Yield / Peak Storage (NVS)
 // ---------------------------------------------------------------------
 Preferences prefs;
 
@@ -249,6 +665,7 @@ struct SolarDailyPoint {
   float stbdMaxAmps;
   float portYieldAh;
   float stbdYieldAh;
+  float engineYieldAh;
 };
 
 const int SOLAR_30D_SIZE = 30;
@@ -360,6 +777,9 @@ void maybeUpdateWindData(const String &line) {
 
   windFix.windAngle = adjustedAngle;
   windFix.windSpeed = speedStr.toDouble();
+  if ((float)windFix.windSpeed > windIntervalMaxSpeed) {
+    windIntervalMaxSpeed = (float)windFix.windSpeed;
+  }
   if (refStr.length() > 0) windFix.ref = refStr.charAt(0);
   if (unitStr.length() > 0) windFix.units = unitStr.charAt(0);
   windFix.valid = true;
@@ -513,6 +933,7 @@ void pollWindSerial() {
 
 VictronBLE victron;
 WebServer server(80);
+bool otaInProgress = false;
 
 struct SolarDataHolder {
   bool valid = false;
@@ -585,19 +1006,10 @@ struct {
   bool tankStale = false;
   double tankPct = -1;
   double tankCapacityLiters = -1;
+  bool headingValid = false;
+  uint32_t headingLastUpdate = 0;
+  double headingDeg = 0;
 } heaterLatest;
-
-IPAddress ICEBOX_IP(192, 168, 8, 67);
-
-struct {
-  bool valid = false;
-  uint32_t lastUpdate = 0;
-  double fridgeTempC = 0;
-  double crisperTempC = 0;
-  bool compressorOn = false;
-  uint8_t dutyPercent = 0;
-  uint32_t cycles = 0;
-} iceboxLatest;
 
 const uint32_t TANK_LEVEL_BUCKET_MS = 2UL * 60 * 1000UL;
 const int TANK_LEVEL_NUM_BUCKETS = 30;
@@ -674,14 +1086,33 @@ void pollTelemetry() {
     if (heaterLatest.tankSeen && !heaterLatest.tankStale) {
       recordTankLevelSample(heaterLatest.tankPct, heaterLatest.lastUpdate);
     }
-  } else if (sender == ICEBOX_IP) {
-    iceboxLatest.fridgeTempC  = jsonNumberField(payload, "fridge");
-    iceboxLatest.crisperTempC = jsonNumberField(payload, "crisper");
-    iceboxLatest.compressorOn = jsonBoolField(payload, "compressor");
-    iceboxLatest.dutyPercent  = (uint8_t)jsonNumberField(payload, "duty");
-    iceboxLatest.cycles       = (uint32_t)jsonNumberField(payload, "cycles");
-    iceboxLatest.lastUpdate = millis();
-    iceboxLatest.valid = true;
+
+    bool hdgSeen  = jsonBoolField(payload, "heading_seen");
+    bool hdgStale = jsonBoolField(payload, "heading_stale");
+    bool hasMagKey = payload.indexOf("\"hdg_mag_deg\":") >= 0;
+    bool hasDegKey = payload.indexOf("\"heading_deg\":") >= 0;
+
+    if ((hasMagKey || hasDegKey) && hdgSeen && !hdgStale) {
+      double rawHdg = hasMagKey ? jsonNumberField(payload, "hdg_mag_deg")
+                                : jsonNumberField(payload, "heading_deg");
+      double hdg = rawHdg + MAG_BEARING_OFFSET_DEG;
+      while (hdg >= 360.0) hdg -= 360.0;
+      while (hdg < 0.0) hdg += 360.0;
+      heaterLatest.headingDeg = hdg;
+      heaterLatest.headingValid = true;
+      heaterLatest.headingLastUpdate = heaterLatest.lastUpdate;
+
+      char bodyBuf[64];
+      snprintf(bodyBuf, sizeof(bodyBuf), "IIHDG,%.1f,,,0.0,W", heaterLatest.headingDeg);
+      uint8_t cksum = calculateNmeaChecksum(bodyBuf);
+
+      char finalBuf[80];
+      snprintf(finalBuf, sizeof(finalBuf), "$%s*%02X\r\n", bodyBuf, cksum);
+
+      udpNmea.beginPacket(IPAddress(255, 255, 255, 255), NMEA_UDP_PORT);
+      udpNmea.print(finalBuf);
+      udpNmea.endPacket();
+    }
   }
 }
 
@@ -805,13 +1236,22 @@ void onVictronData(const VictronDevice* dev) {
 }
 
 // ---------------------------------------------------------------------
-// NVS Helpers & Midnight Rollover Check
+// NVS Helpers & Daily Engine / Solar Yield Integration
 // ---------------------------------------------------------------------
 void loadSolar30dHistory() {
   prefs.begin("solar30d", true);
-  solar30dCount = prefs.getBytes("history", solar30dHistory, sizeof(solar30dHistory)) / sizeof(SolarDailyPoint);
+  size_t bytes = prefs.getBytesLength("history");
+  if (bytes == sizeof(solar30dHistory)) {
+    prefs.getBytes("history", solar30dHistory, sizeof(solar30dHistory));
+    solar30dCount = SOLAR_30D_SIZE;
+  } else if (bytes > 0 && (bytes % sizeof(SolarDailyPoint)) == 0) {
+    solar30dCount = (int)(bytes / sizeof(SolarDailyPoint));
+    if (solar30dCount > SOLAR_30D_SIZE) solar30dCount = SOLAR_30D_SIZE;
+    prefs.getBytes("history", solar30dHistory, solar30dCount * sizeof(SolarDailyPoint));
+  } else {
+    solar30dCount = 0;
+  }
   prefs.end();
-  if (solar30dCount > SOLAR_30D_SIZE || solar30dCount < 0) solar30dCount = 0;
 }
 
 void saveSolar30dHistory() {
@@ -822,8 +1262,34 @@ void saveSolar30dHistory() {
 
 static float portDailyPeakYieldAh = 0.0f;
 static float stbdDailyPeakYieldAh = 0.0f;
+static float engineDailyYieldAh = 0.0f;
+static uint32_t lastEngineSampleMs = 0;
+
+void updateEngineDailyYield(uint32_t nowMs) {
+  if (lastEngineSampleMs == 0) {
+    lastEngineSampleMs = nowMs;
+    return;
+  }
+  uint32_t elapsedMs = nowMs - lastEngineSampleMs;
+  lastEngineSampleMs = nowMs;
+
+  if (elapsedMs > 60000UL) elapsedMs = 60000UL;
+
+  bool anySolar = solarPortLatest.valid || solarStbdLatest.valid;
+  if (!shuntLatest.valid || !anySolar) return;
+
+  float solarA = (solarPortLatest.valid ? (float)solarPortLatest.data.batteryCurrent : 0.0f) +
+                 (solarStbdLatest.valid ? (float)solarStbdLatest.data.batteryCurrent : 0.0f);
+  float battA = (float)shuntLatest.data.current;
+
+  float engineA = (battA > solarA + 0.05f) ? (battA - solarA) : 0.0f;
+  engineDailyYieldAh += engineA * ((float)elapsedMs / 3600000.0f);
+}
 
 void pollSolar30dHistory() {
+  uint32_t nowMs = millis();
+  updateEngineDailyYield(nowMs);
+
   // Use either GPS time or fallback to system time if valid
   time_t nowEpoch = time(nullptr);
   if (nowEpoch < 1700000000) return;
@@ -852,10 +1318,11 @@ void pollSolar30dHistory() {
 
     SolarDailyPoint newPoint = {
       localEpochDay,
-      (float)solarMaxCurrentLast10h(solarPortHistoryTracker, millis()),
-      (float)solarMaxCurrentLast10h(solarStbdHistoryTracker, millis()),
+      (float)solarMaxCurrentLast10h(solarPortHistoryTracker, nowMs),
+      (float)solarMaxCurrentLast10h(solarStbdHistoryTracker, nowMs),
       portDailyPeakYieldAh,
-      stbdDailyPeakYieldAh
+      stbdDailyPeakYieldAh,
+      engineDailyYieldAh
     };
 
     if (solar30dCount < SOLAR_30D_SIZE) {
@@ -871,6 +1338,7 @@ void pollSolar30dHistory() {
     
     portDailyPeakYieldAh = 0.0f;
     stbdDailyPeakYieldAh = 0.0f;
+    engineDailyYieldAh = 0.0f;
     lastEpochDay = currentLocalDay;
   }
 }
@@ -941,6 +1409,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; }
   .card h2, .card h1 { margin: 0 0 4px 0; font-size: 1.05rem; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .card .header-title { display: flex; align-items: center; gap: 8px; }
+  .card a, .card a:visited, .card a:hover, .card a:active { color: inherit; text-decoration: none; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block; }
   .dot.ok, .dot.green-dot { background: var(--accent); }
   .dot.stale { background: var(--bad); }
@@ -961,6 +1430,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   .sub-header-text { font-size: 0.9rem; font-weight: normal; color: var(--muted); margin-right: 0.6em; }
 
   .footer { text-align: center; color: var(--muted); font-size: 0.75rem; margin-top: 24px; }
+  .footer a { color: var(--muted); text-decoration: underline; }
 
   .status-bar {
     display: flex; align-items: center; justify-content: center; gap: 18px;
@@ -983,6 +1453,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   <div class="status-bar">
     <a href="/nmea" style="color: inherit; text-decoration: none;"><span class="status-pill" id="gps-pill">GPS</span></a>
     <span class="status-pill" id="ais-pill">AIS</span>
+    <span class="status-pill" id="hdg-pill">HDG: --°</span>
     <a href="/wind" style="color: inherit; text-decoration: none;"><span class="status-pill" id="wind-speed-pill">WIND: -- kt</span></a>
     <span class="status-pill" id="gps-time-text">--:--:-- --</span>
   </div>
@@ -1032,7 +1503,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
 
   <div class="grid">
     <div class="card">
-      <h2><span class="header-title"><span class="dot" id="shunt-dot"></span><a href="/shunt" style="color: inherit; text-decoration: none;">Battery Shunt</a></span></h2>
+      <h2><span class="header-title"><span class="dot" id="shunt-dot"></span><a href="/shunt">Battery Shunt</a></span></h2>
       <div class="sub-line" id="shunt-age">waiting for data&hellip;</div>
       <div class="rows">
         <div class="label">Voltage</div><div class="value" id="shunt-voltage">&mdash;</div>
@@ -1059,18 +1530,18 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
       </div>
     </div>
     <div class="card">
-      <h2><span class="header-title"><span class="dot" id="solar-dot"></span><a href="/solar" style="color: inherit; text-decoration: none;">Solar Chargers</a></span><span class="sub-header-text">Port / Stbd</span></h2>
+      <h2><span class="header-title"><span class="dot" id="solar-dot"></span><a href="/solar">Solar Chargers</a></span><span class="sub-header-text">Port / Stbd</span></h2>
       <div class="sub-line" id="solar-age">waiting for data&hellip;</div>
       <div class="rows">
         <div class="label">Charge state</div><div class="value big" id="solar-state">&mdash; / &mdash;</div>
         <div class="label">Battery voltage (V)</div><div class="value" id="solar-voltage">&mdash; / &mdash;</div>
         <div class="label">Charge current (A)</div><div class="value green big" id="solar-current">&mdash; / &mdash;</div>
         <div class="label">Max current 10h (A)</div><div class="value" id="solar-max-current">&mdash; / &mdash;</div>
-        <div class="label"><a href="/solar-yield" style="color: inherit; text-decoration: none; text-underline-offset: 3px;">Yield today (Ah)</a></div><div class="value" id="solar-yield">&mdash; / &mdash;</div>
+        <div class="label"><a href="/solar-yield">Yield today (Ah)</a></div><div class="value" id="solar-yield">&mdash; / &mdash;</div>
       </div>
 
       <div class="section-label" style="border-top: 1px solid var(--border); padding-top: 16px; margin-top: 16px;">
-      <h1 style="color: var(--text);"><span class="header-title"><span class="dot" id="temps-dot"></span><a href="/temps" style="color: inherit; text-decoration: none;">Temperatures</a></span></h1>
+      <h1 style="color: var(--text);"><span class="header-title"><span class="dot" id="temps-dot"></span><a href="/temps">Temperatures</a></span></h1>
       </div>
       <div class="rows">
         <div class="label">Cabin1</div><div class="value green big" id="temp-cabin1">&mdash;</div>
@@ -1081,7 +1552,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
     <div class="card">
       <div class="split">
         <div class="half">
-          <h2><span class="header-title"><span class="dot" id="heater-dot"></span><a href="http://192.168.8.65/" style="color: inherit; text-decoration: none;">Diesel Heater</a></span></h2>
+          <h2><span class="header-title"><span class="dot" id="heater-dot"></span><a href="http://192.168.8.65/">Diesel Heater</a></span></h2>
           <div class="sub-line" id="heater-age">waiting for data&hellip;</div>
           <div class="rows">
             <div class="label">Burn rate</div><div class="value green big" id="heater-rate">&mdash;</div>
@@ -1091,20 +1562,19 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
           </div>
         </div>
         <div class="half">
-          <h2><span class="header-title"><span class="dot" id="icebox-dot"></span><a href="http://192.168.8.67/" style="color: inherit; text-decoration: none;">Icebox</a></span></h2>
-          <div class="sub-line" id="icebox-age">waiting for data&hellip;</div>
+          <h2><span class="header-title"><span class="dot" id="tides-dot"></span><a href="/tides">Tides</a></span></h2>
+          <div class="sub-line" id="tides-station">waiting for GPS fix&hellip;</div>
           <div class="rows">
-            <div class="label">Fridge</div><div class="value big" id="icebox-fridge">&mdash;</div>
-            <div class="label">Crisper</div><div class="value big" id="icebox-crisper">&mdash;</div>
-            <div class="label">Compressor</div><div class="value" id="icebox-compressor">&mdash;</div>
-            <div class="label">Duty Cycle</div><div class="value" id="icebox-duty">&mdash;</div>
+            <div class="label">Current / Trend</div><div class="value big" id="tides-current">&mdash;</div>
+            <div class="label">Next High</div><div class="value" id="tides-next-high">&mdash;</div>
+            <div class="label">Next Low</div><div class="value" id="tides-next-low">&mdash;</div>
           </div>
         </div>
       </div>
     </div>
   </div>
 
-  <div class="footer">Auto-refreshing every 2s &middot; 192.168.8.66 &middot; <span id="sys-stats">uptime &mdash;</span></div>
+  <div class="footer">Auto-refreshing every 2s &middot; 192.168.8.66 &middot; <span id="sys-stats">uptime &mdash;</span> &middot; <a href="/update">OTA Update</a></div>
 </div>
 
 <script>
@@ -1115,9 +1585,9 @@ function ageStr(ms) {
   if (s < 60) return "updated " + s + "s ago";
   return "updated " + Math.round(s / 60) + "m ago";
 }
-function setDot(id, valid, ageMs) {
+function setDot(id, valid, ageMs, maxAgeMs = 15000) {
   const el = document.getElementById(id);
-  el.className = "dot " + (!valid ? "" : (ageMs < 15000 ? "ok" : "stale"));
+  el.className = "dot " + (!valid ? "" : (ageMs < maxAgeMs ? "ok" : "stale"));
 }
 
 function setPill(id, valid, ageMs, maxAgeMs = 15000) {
@@ -1206,8 +1676,12 @@ async function refresh() {
 
     setPill("gps-pill", d.gps.valid, d.gps.ageMs);
     setPill("ais-pill", d.ais.valid, d.ais.ageMs, 60000);
+
+    const hdgPill = document.getElementById("hdg-pill");
+    const hdgValid = d.heading && d.heading.valid && d.heading.ageMs < 60000;
+    setPill("hdg-pill", d.heading && d.heading.valid, d.heading ? d.heading.ageMs : null, 60000);
+    hdgPill.textContent = hdgValid ? `HDG: ${d.heading.deg.toFixed(0)}°` : "HDG: --°";
     
-    // Wind Speed Pill (between AIS and time pill)
     const windPill = document.getElementById("wind-speed-pill");
     const windValid = d.wind.valid && d.wind.ageMs < 30000;
     windPill.className = "status-pill " + (windValid ? "ok" : "bad");
@@ -1276,13 +1750,22 @@ async function refresh() {
       }
     }
 
-    setDot("icebox-dot", d.icebox.valid, d.icebox.ageMs);
-    document.getElementById("icebox-age").textContent = ageStr(d.icebox.valid ? d.icebox.ageMs : null);
-    if (d.icebox.valid) {
-      document.getElementById("icebox-fridge").textContent = d.icebox.fridgeTemp.toFixed(1) + " \u00b0C";
-      document.getElementById("icebox-crisper").textContent = d.icebox.crisperTemp.toFixed(1) + " \u00b0C";
-      document.getElementById("icebox-compressor").textContent = d.icebox.compressorOn ? "ON" : "OFF";
-      document.getElementById("icebox-duty").textContent = d.icebox.dutyPercent + " %";
+    if (d.tides) {
+      setDot("tides-dot", d.tides.valid, d.tides.ageMs, 3600000);
+      if (d.tides.valid) {
+        document.getElementById("tides-station").textContent = d.tides.station + " (" + d.tides.distKm.toFixed(1) + " km)";
+        const curEl = document.getElementById("tides-current");
+        const arrow = d.tides.trend === "Rising" ? "\u25b2 " : (d.tides.trend === "Falling" ? "\u25bc " : "");
+        curEl.textContent = arrow + (d.tides.heightM * 3.28084).toFixed(1) + " ft · " + d.tides.trend;
+        curEl.style.color = d.tides.trend === "Rising" ? "var(--accent)" : (d.tides.trend === "Falling" ? "var(--blue)" : "var(--text)");
+        document.getElementById("tides-next-high").textContent = d.tides.nextHigh;
+        document.getElementById("tides-next-low").textContent = d.tides.nextLow;
+      } else {
+        document.getElementById("tides-station").textContent = d.gps.valid ? "fetching CHS station…" : "waiting for GPS fix…";
+        document.getElementById("tides-current").textContent = "—";
+        document.getElementById("tides-next-high").textContent = "—";
+        document.getElementById("tides-next-low").textContent = "—";
+      }
     }
 
     const solarOk = solarValid, battOk = d.shunt.valid;
@@ -1345,6 +1828,403 @@ setInterval(refresh, 2000);
 </body>
 </html>
 )HTML";
+
+// ---------------------------------------------------------------------
+// OTA Web Update Page & Setup
+// ---------------------------------------------------------------------
+const char OTA_PAGE_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firmware OTA Update</title>
+<style>
+  :root {
+    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
+    --accent: #3ddc84; --bad: #ff5c5c; --border: #24384a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  .wrap { max-width: 600px; margin: 0 auto; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0; }
+  .back-btn {
+    color: var(--muted); text-decoration: none; font-size: 0.9rem;
+    padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card);
+  }
+  .back-btn:hover { color: var(--text); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+  input[type=file] { width: 100%; margin: 14px 0; color: var(--muted); }
+  button {
+    background: var(--accent); color: #09130d; border: 0; border-radius: 8px;
+    padding: 10px 18px; font-weight: 700; cursor: pointer;
+  }
+  #status { margin-top: 14px; font-size: 0.9rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>OTA Firmware Update</h1>
+    <a href="/" class="back-btn">&larr; Dashboard</a>
+  </div>
+  <div class="card">
+    <p style="margin-top:0; color:var(--muted); font-size:0.9rem;">
+      Select a compiled <code>firmware.bin</code> file for ESP32-S3.
+    </p>
+    <form id="otaForm" method="POST" action="/update" enctype="multipart/form-data">
+      <input type="file" name="firmware" accept=".bin" required>
+      <button type="submit">Upload &amp; Reboot</button>
+    </form>
+    <div id="status"></div>
+  </div>
+</div>
+<script>
+document.getElementById("otaForm").addEventListener("submit", function(e) {
+  e.preventDefault();
+  const fileInput = this.querySelector('input[type="file"]');
+  if (!fileInput.files.length) return;
+  const statusEl = document.getElementById("status");
+  statusEl.textContent = "Uploading firmware...";
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/update", true);
+  xhr.upload.onprogress = function(ev) {
+    if (ev.lengthComputable) {
+      const pct = Math.round((ev.loaded / ev.total) * 100);
+      statusEl.textContent = "Uploading: " + pct + "%";
+    }
+  };
+  xhr.onload = function() {
+    if (xhr.status === 200) {
+      statusEl.textContent = "Update complete! Rebooting device...";
+      setTimeout(() => { window.location.href = "/"; }, 6000);
+    } else {
+      statusEl.textContent = "Update failed (" + xhr.status + "): " + xhr.responseText;
+    }
+  };
+  xhr.onerror = function() {
+    statusEl.textContent = "Network error during upload.";
+  };
+  const fd = new FormData();
+  fd.append("firmware", fileInput.files[0]);
+  xhr.send(fd);
+});
+</script>
+</body>
+</html>
+)HTML";
+
+void setupOTA() {
+  ArduinoOTA.setHostname(DEVICE_HOSTNAME);
+  // Optional: set a password in secrets.h, e.g. #define OTA_PASSWORD "changeme"
+  #ifdef OTA_PASSWORD
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  #endif
+
+  ArduinoOTA.onStart([]() {
+    otaInProgress = true;
+    String type = (ArduinoOTA.getCommand() == U_FLASH) ? "firmware" : "filesystem";
+    Serial.println("[OTA] Start updating " + type);
+  });
+
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    esp_task_wdt_reset();
+    static uint8_t lastPct = 101;
+    uint8_t pct = (total > 0) ? (progress * 100U) / total : 0;
+    if (pct != lastPct && pct % 10 == 0) {
+      lastPct = pct;
+      Serial.printf("[OTA] Progress: %u%%\n", pct);
+    }
+  });
+
+  ArduinoOTA.onEnd([]() {
+    otaInProgress = false;
+    Serial.println("\n[OTA] Complete, rebooting...");
+  });
+
+  ArduinoOTA.onError([](ota_error_t error) {
+    otaInProgress = false;
+    Serial.printf("[OTA] Error[%u]\n", error);
+  });
+
+  ArduinoOTA.begin();
+  Serial.println("[OTA] ArduinoOTA ready.");
+
+  server.on("/update", HTTP_GET, []() {
+    server.sendHeader("Connection", "close");
+    server.send_P(200, "text/html", OTA_PAGE_HTML);
+  });
+
+  server.on(
+    "/update", HTTP_POST,
+    []() {
+      bool ok = !Update.hasError();
+      otaInProgress = false;
+      server.sendHeader("Connection", "close");
+      server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : Update.errorString());
+      if (ok) {
+        delay(300);
+        ESP.restart();
+      }
+    },
+    []() {
+      HTTPUpload& upload = server.upload();
+      if (upload.status == UPLOAD_FILE_START) {
+        otaInProgress = true;
+        esp_task_wdt_reset();
+        Serial.printf("[OTA] Web upload start: %s\n", upload.filename.c_str());
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          Update.printError(Serial);
+        }
+      } else if (upload.status == UPLOAD_FILE_WRITE) {
+        esp_task_wdt_reset();
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+          Update.printError(Serial);
+        }
+      } else if (upload.status == UPLOAD_FILE_END) {
+        esp_task_wdt_reset();
+        if (Update.end(true)) {
+          Serial.printf("[OTA] Web upload success: %u bytes\n", upload.totalSize);
+        } else {
+          Update.printError(Serial);
+        }
+      } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        otaInProgress = false;
+        Update.end();
+        Serial.println("[OTA] Web upload aborted");
+      }
+    }
+  );
+}
+
+// ---------------------------------------------------------------------
+// Plotted Tide Curve Web Page & JSON Endpoint
+// ---------------------------------------------------------------------
+char tideCurveBuf[8192];
+
+void handleTideHistory() {
+  time_t nowEpoch = time(nullptr);
+  int pos = 0;
+  pos += snprintf(tideCurveBuf + pos, sizeof(tideCurveBuf) - pos,
+                  "{\"station\":\"%s\",\"distKm\":%.1f,\"now\":%lu,\"status\":\"%s\",\"reset\":\"%s\",\"curve\":[",
+                  tideData.stationName,
+                  tideData.stationDistKm,
+                  (unsigned long)(nowEpoch > 1700000000 ? nowEpoch : 0),
+                  tideStatus,
+                  resetReasonName());
+
+  for (int i = 0; i < tideData.curveCount; i++) {
+    if (pos >= (int)sizeof(tideCurveBuf) - 96) break;
+    pos += snprintf(tideCurveBuf + pos, sizeof(tideCurveBuf) - pos,
+                     "%s{\"t\":%u,\"h\":%.2f}",
+                     (i > 0) ? "," : "",
+                     tideData.curve[i].timestamp,
+                     tideData.curve[i].heightM);
+  }
+
+  pos += snprintf(tideCurveBuf + pos, sizeof(tideCurveBuf) - pos, "],\"events\":[");
+  for (int i = 0; i < tideData.eventCount; i++) {
+    if (pos >= (int)sizeof(tideCurveBuf) - 96) break;
+    pos += snprintf(tideCurveBuf + pos, sizeof(tideCurveBuf) - pos,
+                     "%s{\"t\":%u,\"h\":%.2f,\"type\":\"%s\"}",
+                     (i > 0) ? "," : "",
+                     tideData.events[i].timestamp,
+                     tideData.events[i].heightM,
+                     tideData.events[i].isHigh ? "High" : "Low");
+  }
+  pos += snprintf(tideCurveBuf + pos, sizeof(tideCurveBuf) - pos, "]}");
+
+  server.sendHeader("Connection", "close");
+  server.send(200, "application/json", tideCurveBuf);
+}
+
+const char TIDES_PAGE_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tide Curve</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  :root {
+    --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
+    --accent: #3ddc84; --blue: #5b9dff; --border: #24384a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0; }
+  .sub { color: var(--muted); font-size: 0.85rem; margin-top: 4px; }
+  .back-btn {
+    color: var(--muted); text-decoration: none; font-size: 0.9rem;
+    padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card);
+  }
+  .back-btn:hover { color: var(--text); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 18px; }
+  .events-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .event-pill {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 14px; display: flex; justify-content: space-between; align-items: center;
+  }
+  .event-type { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .event-val { font-weight: 700; font-size: 1rem; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1 id="page-title">Tide Curve (CHS)</h1>
+      <div class="sub" id="station-sub">Loading station data…</div>
+    </div>
+    <a href="/" class="back-btn">&larr; Dashboard</a>
+  </div>
+  <div class="card">
+    <canvas id="tideChart" height="120"></canvas>
+  </div>
+  <div class="card">
+    <div class="events-grid" id="events-list"></div>
+  </div>
+</div>
+
+<script>
+let tideChart;
+const M_TO_FT = 3.28084; // CHS data is in metres; display in feet
+function fmtTime(ts) {
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+}
+
+// Custom plugin to draw vertical "Now" line
+const nowLinePlugin = {
+  id: 'nowLine',
+  afterDatasetsDraw(chart) {
+    const idx = chart.options.plugins.nowLine?.nowIndex;
+    if (idx == null || idx < 0) return;
+    const meta = chart.getDatasetMeta(0);
+    if (!meta || !meta.data[idx]) return;
+    const x = meta.data[idx].x;
+    const { top, bottom } = chart.chartArea;
+    const ctx = chart.ctx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.setLineDash([5, 5]);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#3ddc84';
+    ctx.moveTo(x, top);
+    ctx.lineTo(x, bottom);
+    ctx.stroke();
+    ctx.fillStyle = '#3ddc84';
+    ctx.font = '600 11px sans-serif';
+    ctx.fillText('NOW', x + 5, top + 14);
+    ctx.restore();
+  }
+};
+
+async function loadTides() {
+  try {
+    const r = await fetch('/tide-history');
+    const data = await r.json();
+    if (!data.curve || data.curve.length === 0) {
+      document.getElementById('station-sub').textContent =
+        'Waiting: ' + (data.status || 'no status') + '  [last reset: ' + (data.reset || '?') + ']';
+      return;
+    }
+
+    document.getElementById('station-sub').textContent =
+      `Station: ${data.station} (${data.distKm.toFixed(1)} km away) · Heights in feet (Chart Datum)`;
+
+    const labels = data.curve.map(p => fmtTime(p.t));
+    const heights = data.curve.map(p => p.h * M_TO_FT);
+
+    // Find closest index to current time
+    let nowIdx = -1;
+    let bestDiff = Infinity;
+    if (data.now > 0) {
+      data.curve.forEach((p, idx) => {
+        const diff = Math.abs(p.t - data.now);
+        if (diff < bestDiff) { bestDiff = diff; nowIdx = idx; }
+      });
+    }
+
+    // Render upcoming high/low pills
+    const evContainer = document.getElementById('events-list');
+    evContainer.innerHTML = '';
+    (data.events || []).forEach(ev => {
+      if (data.now > 0 && ev.t < data.now - 1800) return;
+      const div = document.createElement('div');
+      div.className = 'event-pill';
+      div.innerHTML = `
+        <div>
+          <div class="event-type">${ev.type} Tide</div>
+          <div style="font-size:0.85rem; color:var(--text); margin-top:2px;">${fmtTime(ev.t)}</div>
+        </div>
+        <div class="event-val" style="color:${ev.type === 'High' ? 'var(--accent)' : 'var(--blue)'}">
+          ${(ev.h * M_TO_FT).toFixed(1)} ft
+        </div>
+      `;
+      evContainer.appendChild(div);
+    });
+
+    if (!tideChart) {
+      tideChart = new Chart(document.getElementById('tideChart'), {
+        type: 'line',
+        plugins: [nowLinePlugin],
+        data: {
+          labels,
+          datasets: [{
+            label: 'Tide Height (ft)',
+            data: heights,
+            borderColor: '#5b9dff',
+            backgroundColor: 'rgba(91, 157, 255, 0.15)',
+            fill: true,
+            tension: 0.4,
+            pointRadius: 0
+          }]
+        },
+        options: {
+          responsive: true,
+          scales: {
+            x: { ticks: { color: '#8ea0b3', maxTicksLimit: 12 } },
+            y: { ticks: { color: '#8ea0b3' } }
+          },
+          plugins: {
+            legend: { labels: { color: '#e8eef4' } },
+            nowLine: { nowIndex: nowIdx }
+          }
+        }
+      });
+    } else {
+      tideChart.data.labels = labels;
+      tideChart.data.datasets[0].data = heights;
+      tideChart.options.plugins.nowLine.nowIndex = nowIdx;
+      tideChart.update();
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+loadTides();
+setInterval(loadTides, 60000);
+</script>
+</body>
+</html>
+)HTML";
+
+void handleTidesPage() {
+  server.sendHeader("Connection", "close");
+  server.send_P(200, "text/html", TIDES_PAGE_HTML);
+}
 
 // ---------------------------------------------------------------------
 // NMEA 0183 UDP Gateway Web Page
@@ -1644,25 +2524,29 @@ void pollWindHistory() {
   if (lastWind24hSampleAt != 0 && now - lastWind24hSampleAt < WIND_24H_INTERVAL_MS) return;
   lastWind24hSampleAt = now;
 
-  wind24hHistory[wind24hHead] = { currentTimestamp(), (float)windFix.windSpeed, (float)windFix.windAngle };
+  float peak = (windIntervalMaxSpeed > 0.0f) ? windIntervalMaxSpeed : (float)windFix.windSpeed;
+  wind24hHistory[wind24hHead] = { currentTimestamp(), (float)windFix.windSpeed, peak, (float)windFix.windAngle };
   wind24hHead = (wind24hHead + 1) % WIND_24H_SIZE;
   if (wind24hCount < WIND_24H_SIZE) wind24hCount++;
+
+  windIntervalMaxSpeed = (float)windFix.windSpeed;
 }
 
-char windHistoryBuf[8192];
+char windHistoryBuf[10240];
 
 void handleWindHistory() {
   int pos = 0;
   pos += snprintf(windHistoryBuf + pos, sizeof(windHistoryBuf) - pos, "[");
   int start = (wind24hHead - wind24hCount + WIND_24H_SIZE) % WIND_24H_SIZE;
   for (int i = 0; i < wind24hCount; i++) {
-    if (pos >= (int)sizeof(windHistoryBuf) - 64) break;
+    if (pos >= (int)sizeof(windHistoryBuf) - 80) break;
     int idx = (start + i) % WIND_24H_SIZE;
     pos += snprintf(windHistoryBuf + pos, sizeof(windHistoryBuf) - pos,
-                     "%s{\"t\":%u,\"s\":%.1f,\"a\":%.1f}",
+                     "%s{\"t\":%u,\"s\":%.1f,\"m\":%.1f,\"a\":%.1f}",
                      (i > 0) ? "," : "",
                      wind24hHistory[idx].timestamp,
                      wind24hHistory[idx].speed,
+                     wind24hHistory[idx].maxSpeed,
                      wind24hHistory[idx].angle);
   }
   pos += snprintf(windHistoryBuf + pos, sizeof(windHistoryBuf) - pos, "]");
@@ -1681,7 +2565,7 @@ const char WIND_PAGE_HTML[] PROGMEM = R"HTML(
 <style>
   :root {
     --bg: #0f1720; --card: #182634; --text: #e8eef4; --muted: #8ea0b3;
-    --accent: #3ddc84; --blue: #5b9dff; --border: #24384a;
+    --accent: #3ddc84; --orange: #ffb020; --blue: #5b9dff; --border: #24384a;
   }
   * { box-sizing: border-box; }
   body {
@@ -1689,8 +2573,10 @@ const char WIND_PAGE_HTML[] PROGMEM = R"HTML(
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
   }
   .wrap { max-width: 900px; margin: 0 auto; }
-  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
   h1 { font-size: 1.3rem; font-weight: 600; margin: 0; }
+  .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+  .sub strong { color: var(--orange); font-variant-numeric: tabular-nums; }
   .back-btn {
     color: var(--muted); text-decoration: none; font-size: 0.9rem;
     padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card);
@@ -1702,7 +2588,10 @@ const char WIND_PAGE_HTML[] PROGMEM = R"HTML(
 <body>
 <div class="wrap">
   <div class="header">
-    <h1>Wind Speed (Last 24 Hours)</h1>
+    <div>
+      <h1>Wind Speed (Last 24 Hours)</h1>
+      <div class="sub">24h Max: <strong id="max-24h">-- kt</strong></div>
+    </div>
     <a href="/" class="back-btn">&larr; Dashboard</a>
   </div>
   <div class="card">
@@ -1722,21 +2611,46 @@ async function loadHistory() {
     const data = await r.json();
     const labels = data.map(p => fmtTime(p.t));
     const speeds = data.map(p => p.s);
+    const maxSpeeds = data.map(p => p.m ?? p.s);
+
+    const overallMax = maxSpeeds.length ? Math.max(...maxSpeeds) : 0;
+    document.getElementById('max-24h').textContent = maxSpeeds.length ? overallMax.toFixed(1) + ' kt' : '-- kt';
+    const maxLineData = labels.map(() => overallMax);
 
     if (!windChart) {
       windChart = new Chart(document.getElementById('windChart'), {
         type: 'line',
         data: {
           labels,
-          datasets: [{
-            label: 'Wind Speed (kt)',
-            data: speeds,
-            borderColor: '#5b9dff',
-            backgroundColor: 'rgba(91, 157, 255, 0.1)',
-            fill: true,
-            tension: 0.3,
-            pointRadius: 0
-          }]
+          datasets: [
+            {
+              label: 'Wind Speed (kt)',
+              data: speeds,
+              borderColor: '#5b9dff',
+              backgroundColor: 'rgba(91, 157, 255, 0.1)',
+              fill: true,
+              tension: 0.3,
+              pointRadius: 0
+            },
+            {
+              label: '10m Gust Peak (kt)',
+              data: maxSpeeds,
+              borderColor: '#ffb020',
+              backgroundColor: 'transparent',
+              fill: false,
+              tension: 0.3,
+              pointRadius: 0
+            },
+            {
+              label: `24h Max (${overallMax.toFixed(1)} kt)`,
+              data: maxLineData,
+              borderColor: '#ff5c5c',
+              borderDash: [6, 6],
+              borderWidth: 1.5,
+              fill: false,
+              pointRadius: 0
+            }
+          ]
         },
         options: {
           responsive: true,
@@ -1752,6 +2666,9 @@ async function loadHistory() {
     } else {
       windChart.data.labels = labels;
       windChart.data.datasets[0].data = speeds;
+      windChart.data.datasets[1].data = maxSpeeds;
+      windChart.data.datasets[2].data = maxLineData;
+      windChart.data.datasets[2].label = `24h Max (${overallMax.toFixed(1)} kt)`;
       windChart.update();
     }
   } catch (e) {
@@ -1771,7 +2688,7 @@ void handleWindPage() {
 }
 
 // ---------------------------------------------------------------------
-// 30-Day Solar Yield & Peak Current Web Page & Endpoint
+// 30-Day Solar & Engine Yield / Peak Current Web Page & Endpoint
 // ---------------------------------------------------------------------
 char solar30dBuf[4096];
 
@@ -1781,13 +2698,14 @@ void handleSolar30dHistory() {
   for (int i = 0; i < solar30dCount; i++) {
     if (pos >= (int)sizeof(solar30dBuf) - 128) break;
     pos += snprintf(solar30dBuf + pos, sizeof(solar30dBuf) - pos,
-                     "%s{\"day\":%u,\"pMax\":%.2f,\"sMax\":%.2f,\"pYield\":%.1f,\"sYield\":%.1f}",
+                     "%s{\"day\":%u,\"pMax\":%.2f,\"sMax\":%.2f,\"pYield\":%.1f,\"sYield\":%.1f,\"eYield\":%.1f}",
                      (i > 0) ? "," : "",
                      solar30dHistory[i].epochDay,
                      solar30dHistory[i].portMaxAmps,
                      solar30dHistory[i].stbdMaxAmps,
                      solar30dHistory[i].portYieldAh,
-                     solar30dHistory[i].stbdYieldAh);
+                     solar30dHistory[i].stbdYieldAh,
+                     solar30dHistory[i].engineYieldAh);
   }
   pos += snprintf(solar30dBuf + pos, sizeof(solar30dBuf) - pos, "]");
   server.sendHeader("Connection", "close");
@@ -1800,7 +2718,7 @@ const char YIELD_PAGE_HTML[] PROGMEM = R"HTML(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Solar Yield (30 Days)</title>
+<title>Daily Yield (30 Days)</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <style>
   :root {
@@ -1826,7 +2744,7 @@ const char YIELD_PAGE_HTML[] PROGMEM = R"HTML(
 <body>
 <div class="wrap">
   <div class="header">
-    <h1>Solar Daily Performance (Last 30 Days)</h1>
+    <h1>Daily Charging Yield &amp; Solar Peak (Last 30 Days)</h1>
     <a href="/" class="back-btn">&larr; Dashboard</a>
   </div>
   <div class="card">
@@ -1855,7 +2773,8 @@ async function load30d() {
         labels,
         datasets: [
           { label: 'Port Yield (Ah)', data: data.map(p => p.pYield), backgroundColor: '#ffb020' },
-          { label: 'Stbd Yield (Ah)', data: data.map(p => p.sYield), backgroundColor: '#5b9dff' }
+          { label: 'Stbd Yield (Ah)', data: data.map(p => p.sYield), backgroundColor: '#5b9dff' },
+          { label: 'Engine Yield (Ah)', data: data.map(p => p.eYield ?? 0), backgroundColor: '#c084fc' }
         ]
       },
       options: {
@@ -2217,7 +3136,7 @@ void handleRoot() {
 
 void handleData() {
   uint32_t now = millis();
-  char buf[3400];
+  char buf[3900];
 
   double tankMaxPct = tankLevelMaxLast1h(now);
   bool tankMaxValid = tankMaxPct >= 0;
@@ -2239,7 +3158,6 @@ void handleData() {
     if (gpsTimeValid) {
       timeAgeMs = now - gpsTimeLastSet;
     } else {
-      // Synced via NTP or fallback
       timeAgeMs = 0; 
     }
   }
@@ -2255,6 +3173,52 @@ void handleData() {
       localtime_r(&st.sunset, &t);    strftime(setStr, sizeof(setStr), "\"%I:%M %p\"", &t);
       localtime_r(&st.civilDusk, &t);  strftime(duskStr, sizeof(duskStr), "\"%I:%M %p\"", &t);
       sunValid = true;
+    }
+  }
+
+  // Compute current tide height, trend, and next High/Low events
+  float tideCurH = 0.0f;
+  const char* tideTrend = "Unknown";
+  char nextHighStr[32] = "—";
+  char nextLowStr[32] = "—";
+  bool tideComputed = false;
+
+  if (tideData.valid && timeValid && tideData.curveCount >= 2) {
+    for (int i = 0; i < tideData.curveCount - 1; i++) {
+      uint32_t t0 = tideData.curve[i].timestamp;
+      uint32_t t1 = tideData.curve[i + 1].timestamp;
+      if ((uint32_t)nowEpoch >= t0 && (uint32_t)nowEpoch <= t1 && t1 > t0) {
+        float frac = (float)((uint32_t)nowEpoch - t0) / (float)(t1 - t0);
+        float h0 = tideData.curve[i].heightM;
+        float h1 = tideData.curve[i + 1].heightM;
+        tideCurH = h0 + frac * (h1 - h0);
+        float rateMPerHr = (h1 - h0) * 3600.0f / (float)(t1 - t0);
+        if (rateMPerHr > 0.05f) tideTrend = "Rising";
+        else if (rateMPerHr < -0.05f) tideTrend = "Falling";
+        else tideTrend = "Slack";
+        tideComputed = true;
+        break;
+      }
+    }
+
+    bool foundHigh = false, foundLow = false;
+    for (int i = 0; i < tideData.eventCount; i++) {
+      if (tideData.events[i].timestamp > (uint32_t)nowEpoch) {
+        struct tm evTm;
+        time_t evEpoch = (time_t)tideData.events[i].timestamp;
+        localtime_r(&evEpoch, &evTm);
+        char tBuf[16];
+        strftime(tBuf, sizeof(tBuf), "%I:%M %p", &evTm);
+
+        if (tideData.events[i].isHigh && !foundHigh) {
+          snprintf(nextHighStr, sizeof(nextHighStr), "%s (%.1f ft)", tBuf, tideData.events[i].heightM * 3.28084f);
+          foundHigh = true;
+        } else if (!tideData.events[i].isHigh && !foundLow) {
+          snprintf(nextLowStr, sizeof(nextLowStr), "%s (%.1f ft)", tBuf, tideData.events[i].heightM * 3.28084f);
+          foundLow = true;
+        }
+        if (foundHigh && foundLow) break;
+      }
     }
   }
 
@@ -2290,13 +3254,14 @@ void handleData() {
       "\"gps\":{\"valid\":%s,\"ageMs\":%lu,\"msgCount\":%lu,\"lastMsg\":\"%s\"},"
       "\"wind\":{\"valid\":%s,\"ageMs\":%lu,\"msgCount\":%lu,\"angle\":%.1f,\"speed\":%.1f,\"units\":\"%c\",\"lastMsg\":\"%s\"},"
       "\"ais\":{\"valid\":%s,\"ageMs\":%lu,\"msgCount\":%lu,\"lastMsg\":\"%s\"},"
+      "\"heading\":{\"valid\":%s,\"ageMs\":%lu,\"deg\":%.1f},"
       "\"timeInfo\":{\"valid\":%s,\"ageMs\":%lu,\"text\":\"%s\"},"
       "\"heater\":{\"valid\":%s,\"ageMs\":%lu,\"rateLph\":%.2f,\"todayLiters\":%.3f,\"totalLiters\":%.3f,\"pulses\":%lu,"
         "\"tankValid\":%s,\"tankStale\":%s,\"tankCapacityLiters\":%.1f,"
         "\"tankMaxPct1h\":%s"
       "},"
-      "\"icebox\":{\"valid\":%s,\"ageMs\":%lu,\"fridgeTemp\":%.1f,\"crisperTemp\":%.1f,\"compressorOn\":%s,\"dutyPercent\":%u},"
-      "\"system\":{\"uptimeSec\":%lu,\"freeHeap\":%u,\"minFreeHeap\":%u,\"maxAllocHeap\":%u,\"bootFreeHeap\":%u}"
+      "\"tides\":{\"valid\":%s,\"ageMs\":%lu,\"station\":\"%s\",\"distKm\":%.1f,\"heightM\":%.2f,\"trend\":\"%s\",\"nextHigh\":\"%s\",\"nextLow\":\"%s\"},"
+      "\"system\":{\"uptimeSec\":%lu}"
     "}",
     shuntLatest.valid ? "true" : "false",
     (unsigned long)(shuntLatest.valid ? now - shuntLatest.lastUpdate : 0),
@@ -2341,6 +3306,9 @@ void handleData() {
     (unsigned long)(aisLinkStatus.everSeen ? now - aisLinkStatus.lastByte : 0),
     (unsigned long)aisMsgCount,
     aisLastMsg.c_str(),
+    heaterLatest.headingValid ? "true" : "false",
+    (unsigned long)(heaterLatest.headingValid ? now - heaterLatest.headingLastUpdate : 0),
+    heaterLatest.headingDeg,
     timeValid ? "true" : "false",
     (unsigned long)timeAgeMs,
     timeStr,
@@ -2354,12 +3322,14 @@ void handleData() {
     heaterLatest.tankStale ? "true" : "false",
     heaterLatest.tankCapacityLiters,
     tankMaxPctStr,
-    iceboxLatest.valid ? "true" : "false",
-    (unsigned long)(iceboxLatest.valid ? now - iceboxLatest.lastUpdate : 0),
-    iceboxLatest.fridgeTempC,
-    iceboxLatest.crisperTempC,
-    iceboxLatest.compressorOn ? "true" : "false",
-    iceboxLatest.dutyPercent,
+    tideComputed ? "true" : "false",
+    (unsigned long)(tideData.valid ? now - tideData.lastFetchMs : 0),
+    tideData.stationName,
+    tideData.stationDistKm,
+    tideCurH,
+    tideTrend,
+    nextHighStr,
+    nextLowStr,
     (unsigned long)(millis() / 1000)
   );
 
@@ -2412,6 +3382,8 @@ void setup() {
   server.on("/wind", handleWindPage);
   server.on("/wind-history", handleWindHistory);
   server.on("/nmea", handleNmeaPage);
+  server.on("/tides", handleTidesPage);
+  server.on("/tide-history", handleTideHistory);
 
   victron.setMinInterval(100);
 
@@ -2475,14 +3447,16 @@ void setup() {
   victron.addDevice("Battery Shunt", SHUNT_MAC, SHUNT_KEY, DEVICE_TYPE_BATTERY_MONITOR);
 
   telemetryUdp.begin(TELEMETRY_UDP_PORT);
-  Serial.print("Listening for heater/icebox telemetry on UDP:");
+  Serial.print("Listening for heater telemetry on UDP:");
   Serial.println(TELEMETRY_UDP_PORT);
 
   server.on("/", handleRoot);
   server.on("/data", handleData);
   server.begin();
+  setupOTA();
   Serial.println("Web server started.");
   Serial.println("Dashboard: http://192.168.8.66/");
+  Serial.println("OTA Page:  http://192.168.8.66/update");
 
   esp_task_wdt_deinit();
   esp_task_wdt_config_t wdtConfig = {
@@ -2517,6 +3491,16 @@ void loop() {
   esp_task_wdt_reset();
   maintainWiFi();
 
+  if (WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.handle();
+  }
+  server.handleClient();
+
+  if (otaInProgress) {
+    delay(10);
+    return;
+  }
+
   pollGpsSerial();
   pollWindSerial();
   pollAisSerial();
@@ -2524,10 +3508,10 @@ void loop() {
   victron.loop();
   pollTelemetry();
   pollTemps();
+  pollTides();
   pollSolarHistory();
   pollSolar30dHistory();
   pollShuntHistory();
   pollTempHistory();
   pollWindHistory();
-  server.handleClient();
 }
